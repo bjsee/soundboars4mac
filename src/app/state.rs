@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use crate::audio::{Destination, PlayRequest, Playing};
+use crate::audio::{Destination, PlayRequest, Playing, Source};
 use crate::config::{Config, SoundConfig};
 use crate::hotkeys::{BackendKind, Capabilities};
 use crate::library::Library;
@@ -13,6 +13,7 @@ use super::categories::Pane;
 use super::category_dialog::CategoryDialog;
 use super::clips::{ClipId, default_name, file_stem};
 use super::midi::MidiState;
+use super::recording::RecordDialog;
 use super::rename::Rename;
 use super::sound_editor::SoundEditor;
 use super::targets::Targets;
@@ -54,6 +55,10 @@ pub struct AppState {
     pub url_import: Option<UrlImport>,
     /// Why sounds can't be added from URLs (e.g. yt-dlp isn't installed).
     pub url_import_unavailable: Option<String>,
+    /// The "Record sound" window, while open.
+    pub record: Option<RecordDialog>,
+    /// The input devices one can record from.
+    pub input_devices: Vec<Source>,
 }
 
 impl AppState {
@@ -80,6 +85,8 @@ impl AppState {
             midi: MidiState::default(),
             url_import: None,
             url_import_unavailable: None,
+            record: None,
+            input_devices: Vec::new(),
         }
     }
 

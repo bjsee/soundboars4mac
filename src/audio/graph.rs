@@ -6,6 +6,8 @@ use std::collections::BTreeMap;
 
 use serde::Deserialize;
 
+use super::output::RECORDER_NODE_NAME;
+
 /// `media.class` of a stream that records audio, i.e. an app listening to a microphone.
 pub const RECORDING_STREAM_CLASS: &str = "Stream/Input/Audio";
 /// `media.class`es of sources a microphone can be mixed in from.
@@ -223,6 +225,8 @@ impl Graph {
         self.nodes
             .iter()
             .filter(|(_, node)| node.media_class == RECORDING_STREAM_CLASS)
+            // Our own recordings aren't something to inject into.
+            .filter(|(_, node)| node.node_name != RECORDER_NODE_NAME)
             .map(|(&node_id, node)| RecordingApp {
                 node_id,
                 app_name: node.app_name.clone(),
@@ -278,6 +282,17 @@ mod tests {
                 priority: 0,
             }
         );
+    }
+
+    #[test]
+    fn our_own_recording_stream_is_no_recording_app() {
+        let mut graph = Graph::default();
+        let recorder = NodeProps {
+            node_name: RECORDER_NODE_NAME.to_owned(),
+            ..discord()
+        };
+        graph.set_node(40, recorder);
+        assert!(graph.recording_apps().is_empty());
     }
 
     #[test]

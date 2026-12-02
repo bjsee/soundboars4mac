@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use super::decode::{DecodeError, Samples};
 use super::format::{CHANNELS, SAMPLE_RATE};
-use super::graph::RecordingApp;
+use super::graph::{RecordingApp, Source};
 use super::link_plan::sums_channels;
 use super::loader::{Decoded, SoundCache};
 use super::mixer::{Command, MixerHandle, Play, Retrigger, SoundId, VoiceId};
@@ -87,6 +87,8 @@ pub enum EngineEvent {
     /// The description of the microphone the virtual microphone mixes in, `None` if there is
     /// none; sent whenever it changes.
     Microphone(Option<String>),
+    /// The input devices one can record from; sent whenever they change.
+    Sources(Vec<Source>),
     /// Something went wrong in PipeWire or the engine.
     Error(String),
     /// A sound started playing.
@@ -421,6 +423,7 @@ impl Controller {
                 self.emit(EngineEvent::RecordingApps(apps));
             }
             Event::Microphone(microphone) => self.emit(EngineEvent::Microphone(microphone)),
+            Event::Sources(sources) => self.emit(EngineEvent::Sources(sources)),
             Event::Error(message) => self.emit(EngineEvent::Error(message)),
         }
     }

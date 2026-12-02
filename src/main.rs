@@ -11,6 +11,7 @@ use soundboars::config::ConfigStore;
 use soundboars::import::ytdlp::YtDlp;
 use soundboars::library::watch::NotifyWatcher;
 use soundboars::midi::MidirInput;
+use soundboars::record::pipewire::PipeWireRecorder;
 use tracing_subscriber::EnvFilter;
 
 fn main() -> anyhow::Result<()> {
@@ -30,6 +31,7 @@ fn main() -> anyhow::Result<()> {
         config,
         midi: Box::new(MidirInput::default()),
         downloader: Box::new(YtDlp::new()),
+        recorder: Box::new(PipeWireRecorder::new()),
     };
     let icon = eframe::icon_data::from_png_bytes(ICON_PNG).context("invalid window icon")?;
     let options = eframe::NativeOptions {

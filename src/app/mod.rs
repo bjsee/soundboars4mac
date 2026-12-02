@@ -10,6 +10,7 @@ mod colors;
 mod hotkeys;
 mod midi;
 mod order;
+mod recording;
 mod rename;
 mod services;
 mod sound_editor;
@@ -36,12 +37,14 @@ use crate::import::{BrowserCookies, DownloadEvent, Downloader};
 use crate::library::durations::DurationProbe;
 use crate::library::watch::{FolderEvent, FolderWatcher};
 use crate::midi::{HOTPLUG_POLL, MidiEvent, MidiInput, MidiService, MidiTrigger};
+use crate::record::{RecordEvent, Recorder};
 
 pub use categories::{Group, Pane};
 pub use category_dialog::{CategoryDialog, CategoryDialogAction};
 pub use clips::ClipId;
 pub use hotkeys::STOP_ALL_ID;
 pub use midi::{LearnTarget, MidiAction, MidiState};
+pub use recording::{RecordAction, RecordDialog, RecordStatus, record_sources};
 pub use rename::{Rename, RenameAction};
 pub use services::{
     AudioBackend, FolderPicker, HotkeyBackends, Player, PortalFolderPicker, SystemHotkeys,
@@ -129,6 +132,9 @@ pub enum Action {
     /// Opens the "Add sound from URL" window.
     OpenUrlImport,
     UrlImport(UrlImportAction),
+    /// Opens the "Record sound" window.
+    OpenRecorder,
+    Record(RecordAction),
 }
 
 /// A change to [`Settings`].
@@ -189,6 +195,7 @@ pub struct Services {
     pub hotkeys: Box<dyn HotkeyBackends>,
     pub midi: Box<dyn MidiInput>,
     pub downloader: Box<dyn Downloader>,
+    pub recorder: Box<dyn Recorder>,
 }
 
 pub struct App {
@@ -203,6 +210,7 @@ pub struct App {
     picked_folders: (mpsc::Sender<PathBuf>, mpsc::Receiver<PathBuf>),
     store: ConfigStore,
     downloader: Box<dyn Downloader>,
+    recorder: Box<dyn Recorder>,
     /// Measures the sounds for their tiles; `None` if its thread couldn't start.
     durations: Option<DurationProbe>,
     /// The config changed and hasn't been saved yet.
@@ -255,6 +263,7 @@ impl App {
             picked_folders: mpsc::channel(),
             store: services.config,
             downloader: services.downloader,
+            recorder: services.recorder,
             durations: start_duration_probe(),
             unsaved: false,
             applied_theme: None,
@@ -305,6 +314,9 @@ impl App {
         }
         for event in self.downloader.poll() {
             self.download_event(event);
+        }
+        for event in self.recorder.poll() {
+            self.record_event(event);
         }
         let measured = self.durations.as_ref().map(DurationProbe::poll);
         for (path, duration) in measured.into_iter().flatten() {
@@ -383,6 +395,11 @@ impl App {
                     .get_or_insert_with(|| UrlImport::open(tab));
             }
             Action::UrlImport(action) => self.url_import_action(action),
+            Action::OpenRecorder => {
+                let tab = self.state.tab;
+                (self.state.record).get_or_insert_with(|| RecordDialog::open(tab));
+            }
+            Action::Record(action) => self.record_action(action),
             Action::RecordStopAllHotkey(recording) => self.state.recording_stop_all = recording,
         }
         self.sync_hotkeys();
@@ -428,6 +445,7 @@ impl App {
                 self.relink();
             }
             EngineEvent::Microphone(microphone) => self.state.targets.set_microphone(microphone),
+            EngineEvent::Sources(sources) => self.state.input_devices = sources,
             EngineEvent::Error(message) => self.show_error(message),
             EngineEvent::DecodeFailed { path, error } => {
                 self.show_error(format!("Could not play {}: {error}", path.display()));
@@ -465,6 +483,46 @@ impl App {
             DownloadEvent::Failed(error) => import.status = ImportStatus::Failed(error),
             DownloadEvent::Done(path) => {
                 self.state.url_import = None;
+                if let Some(tab) = path.parent().and_then(|dir| self.state.tab_index(dir)) {
+                    self.state.select_tab(tab);
+                }
+                self.edit_sound(&ClipId::file(path));
+            }
+        }
+    }
+
+    fn record_action(&mut self, action: RecordAction) {
+        let Some(dialog) = &mut self.state.record else {
+            return;
+        };
+        match action {
+            RecordAction::Start => {
+                if let Some(path) = dialog.start(&self.state.config.tabs) {
+                    self.recorder.start(&dialog.source, &path);
+                }
+            }
+            RecordAction::Stop => {
+                if dialog.stop() {
+                    self.recorder.stop();
+                }
+            }
+            RecordAction::Close => {
+                self.recorder.cancel();
+                self.state.record = None;
+            }
+            _ => dialog.edit(action),
+        }
+    }
+
+    fn record_event(&mut self, event: RecordEvent) {
+        let Some(dialog) = &mut self.state.record else {
+            return;
+        };
+        match event {
+            RecordEvent::Progress { level, length } => dialog.progress(level, length),
+            RecordEvent::Failed(error) => dialog.status = RecordStatus::Failed(error),
+            RecordEvent::Done(path) => {
+                self.state.record = None;
                 if let Some(tab) = path.parent().and_then(|dir| self.state.tab_index(dir)) {
                     self.state.select_tab(tab);
                 }
@@ -805,10 +863,27 @@ impl App {
         self.state.library.remove(tab);
         // It names its tab by index.
         self.state.category_dialog = None;
+        self.record_tab_removed(tab);
         self.watcher.unwatch(&removed.path);
         self.library_changed();
         self.state.select_tab(self.state.tab);
         self.unsaved = true;
+    }
+
+    /// The "Record sound" window names its tab by index: it closes (dropping a recording) with its
+    /// tab and follows its tab when one before it goes.
+    fn record_tab_removed(&mut self, tab: usize) {
+        let Some(dialog) = &mut self.state.record else {
+            return;
+        };
+        match dialog.tab.cmp(&tab) {
+            std::cmp::Ordering::Less => {}
+            std::cmp::Ordering::Equal => {
+                self.recorder.cancel();
+                self.state.record = None;
+            }
+            std::cmp::Ordering::Greater => dialog.tab -= 1,
+        }
     }
 
     fn watch_tabs(&mut self) {
@@ -990,7 +1065,7 @@ impl App {
     }
 
     /// Redraws the current window soon while something moves (playing sounds, a loading waveform,
-    /// a download), else now and then to pick up background events.
+    /// a download, a recording), else now and then to pick up background events.
     fn schedule_repaint(&self, ctx: &egui::Context) {
         let loading = self
             .state
@@ -1001,7 +1076,8 @@ impl App {
                 .state
                 .url_import
                 .as_ref()
-                .is_some_and(UrlImport::is_running);
+                .is_some_and(UrlImport::is_running)
+            || (self.state.record.as_ref()).is_some_and(RecordDialog::is_busy);
         ctx.request_repaint_after(if self.state.playing.is_empty() && !loading {
             IDLE_POLL
         } else {

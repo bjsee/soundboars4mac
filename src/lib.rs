@@ -8,3 +8,4 @@ pub mod hotkeys;
 pub mod import;
 pub mod library;
 pub mod midi;
+pub mod record;

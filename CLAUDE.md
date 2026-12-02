@@ -21,6 +21,7 @@ a chosen app's recording stream.
 | Library | Folder-based: every added folder is a tab, watched with `notify`. Per-sound metadata (name, color, category, hotkey, MIDI, trim, volume) lives in `config.toml`, keyed by path relative to its tab folder. A file can be on the board several times as **clips** (config only, the file is never copied); renaming never renames the file. **Categories** are per tab, one per clip (no tags); the board layout (sections / two panes) and display (tiles / list) are global settings. |
 | Trimming | **Non-destructive**: `start_ms`/`end_ms` stored in config, audio files never modified. Waveform = min/max peaks computed in the background. |
 | URL import | Spawn `yt-dlp -x --audio-format mp3 …` into the chosen tab folder (via a hidden staging folder), parse progress, then open "Edit sound" (trim editor). |
+| Recording | "🎤 Record" dialog → a PipeWire capture stream `soundboars-recorder` (default mic, default sink monitor via `stream.capture.sink`, or a device via `target.object`) → 16-bit 48 kHz stereo WAV (`hound`) in the tab folder, then "Edit sound". |
 | Decoding | `symphonia` (no Opus decoder in 0.6!), resample with `rubato` to 48 kHz stereo f32. |
 | Config | `serde` + `toml` in `$XDG_CONFIG_HOME/soundboars/config.toml` (`directories` crate). |
 | Sharing (planned, milestone 9) | Self-hosted `soundboars-hub` in this repo (cargo workspace: app, hub, shared API types crate). axum + SQLite, blobs on a PVC addressed by sha256 (deduplicated; several shared sounds may point to one blob). Single replica on k3s. No users: API keys `sbk_<id>_<secret>` (only the hash is stored), created/listed/revoked with the hub's CLI via `kubectl exec`, with no admin HTTP API. The **original file** is uploaded with name, volume, trim and tags. Color, hotkey and MIDI stay local. Uploaders can delete their own sounds. The app stores the API key in the Secret Service keychain, never in `config.toml`. |
@@ -91,7 +92,8 @@ scripts/in-container.sh scripts/test-headless.sh run cargo run --example play   
   `audio::virtual_mic` creates the node, it lives as long as its proxy). The service also binds the
   sources and the `default` metadata (`default.audio.source`) and reports the mic it mixes in as
   `EngineEvent::Microphone` (`link_plan::choose_microphone`: the default source, else the highest
-  `priority.session`, never `soundboars-mic` itself). `link_plan::plan_virtual_mic` always links
+  `priority.session`, never `soundboars-mic` itself) and the sources one can record from as
+  `EngineEvent::Sources`. `link_plan::plan_virtual_mic` always links
   inject → virtual mic and the mic → virtual mic only while the virtual mic has consumers
   (`Graph::has_consumers`; a pavucontrol level meter counts too).
   PipeWire < 1.6.9 can silently stop sending metadata changes to every bound client (a client that
@@ -204,7 +206,7 @@ scripts/in-container.sh scripts/test-headless.sh run cargo run --example play   
   become uncategorized). Duplicates keep the category.
 - Top bar (`ui/top_bar.rs`): one row with the title, the tabs and "➕ Folder" (in a sideways
   scroll area that gets the room left), the view switches ("Sections | Two panes", "Tiles |
-  List", `Setting::BoardLayout`/`BoardDisplay`), "Add from URL" and Settings; the search alone in
+  List", `Setting::BoardLayout`/`BoardDisplay`), "Add from URL", "🎤 Record" and Settings; the search alone in
   a full-width row of larger text below. Bottom bar (`ui/bottom_bar.rs`): the "Inject into:"
   picker (its tooltip names the mixed-in microphone), Stop all, what's playing (truncated to the
   room left), the local and call volumes.
@@ -214,8 +216,8 @@ scripts/in-container.sh scripts/test-headless.sh run cargo run --example play   
   dialog module has `dialog(&AppState) -> Option<Dialog>` and `body(ui, state, actions)`; the
   window's close button arrives as `dialog::close_requested(ui)` — treat it as Cancel. When a
   dialog's state goes away, `close_if_gone` closes its window from its own pass (needs the eframe
-  patch). Non-resizable dialogs (Settings, Rename sound, New/Rename category, Add sound from URL)
-  get min = max size, which makes Hyprland/sway float them, and scroll content that doesn't fit;
+  patch). Non-resizable dialogs (Settings, Rename sound, New/Rename category, Add sound from URL,
+  Record sound) get min = max size, which makes Hyprland/sway float them, and scroll content that doesn't fit;
   "Edit sound" stays resizable. Kittest embeds viewports as `egui::Window`s (a dialog's title is its label there).
   Adjust `size` when adding content. Opening a *new* dialog still needs a main-window pass.
 - "Rename sound" (`app/rename.rs` state, `app/ui/rename.rs`): opened by `Action::RenameSound(clip)`
@@ -334,12 +336,39 @@ scripts/in-container.sh scripts/test-headless.sh run cargo run --example play   
   127.0.0.1 (no network; container only); GUI tests use a fake downloader. The animated progress
   bar never lets kittest settle, so those tests use `run_steps`.
 
+## Recording
+
+- `record::Recorder` (in `Services`; one recording at a time, polled per frame → `RecordEvent::
+  {Progress { level, length }, Done(path), Failed(message)}`, no wake-up: the app repaints every
+  50 ms while the dialog is busy); impl `record::pipewire::PipeWireRecorder`, fakes in tests.
+  `RecordSource::{DefaultMicrophone, WhatsPlaying, Device { name, description }}`.
+- `PipeWireRecorder` runs a `recorder` thread per recording with its own `MainLoop` and a capture
+  stream `soundboars-recorder` (`audio::RECORDER_NODE_NAME`, F32 stereo 48 kHz, `AUTOCONNECT`;
+  `stream.capture.sink = true` for what's playing, `target.object = <node.name>` for a device).
+  The RT callback only copies whole frames into an `rtrb` ring (2 s); a 50 ms timer writes them as
+  16-bit WAV (`hound`) and reports the peak and length. It writes into a hidden staging file next
+  to the target (`.soundboars-recording-<name>.wav`, ignored by the library) and renames it on
+  Stop; cancel (or drop) removes it. Recordings stop by themselves after `record::MAX_LENGTH`
+  (10 min). Nothing recorded (no audio ever arrived) is an error, not an empty file.
+- `Graph::recording_apps` skips `soundboars-recorder`, so a recording never shows up in "Inject
+  into". The PipeWire service also reports `Event::Sources` (all sources but the virtual mic;
+  `EngineEvent::Sources` → `AppState::input_devices`) for the dialog's source picker.
+- Dialog: `app/recording.rs` (`RecordDialog`: tab, source, name, `RecordStatus::{Idle, Recording,
+  Saving, Failed}`; `record::new_file` picks `<name>.wav`, numbered `<name> (2).wav` if taken,
+  blank → "Recording") + `app/ui/record.rs` (source/name/tab grid, the time and a dB level meter
+  from −60 dBFS, ⏺ Record / ⏹ Stop / ⟳ Try again). **Closing it (Cancel or the window's close
+  button) drops a running recording**; removing its tab closes it too. Without tabs it offers
+  "➕ Add folder". On `Done` it closes, selects the file's tab and runs `Action::EditSound`.
+- Tests: `tests/recorder.rs` (container only) records a fake `pw-cat` microphone and the sink
+  monitor and checks the WAV's tone, and that cancelling leaves no file; GUI tests use a fake
+  recorder (`run_steps`, like the URL import).
+
 ## Tiling window managers
 
 winit 0.30 never sets an `xdg_toplevel` parent on Wayland, so tiling compositors don't know our
 dialogs are dialogs. Hyprland (`suggestsFloat = parent || min size == max size`, checked in
 0.57.2's source) and sway float fixed-size windows, so the non-resizable dialogs (Settings, Rename
-sound, New/Rename category, Add sound from URL) float on their own (verified on a headless sway). "Edit sound" is
+sound, New/Rename category, Add sound from URL, Record sound) float on their own (verified on a headless sway). "Edit sound" is
 resizable and needs a rule by app ID (`me.maxjoehnk.soundboars`) and initial title. Hyprland ≥ 0.55
 (Lua config, [wiki](https://wiki.hypr.land/0.57.0/configuring/core/rules/window-rules/); RE2
 regex):

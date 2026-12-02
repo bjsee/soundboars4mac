@@ -15,7 +15,8 @@ use soundboars::app::{
     VIRTUAL_MIC_LABEL,
 };
 use soundboars::audio::{
-    Destination, EngineEvent, Peak, PlayRequest, Playing, RecordingApp, Retrigger, Trim, Waveform,
+    Destination, EngineEvent, Peak, PlayRequest, Playing, RecordingApp, Retrigger, Source, Trim,
+    Waveform,
 };
 use soundboars::color::{Preset, TileColor};
 use soundboars::config::{
@@ -30,6 +31,7 @@ use soundboars::library::watch::{FolderEvent, FolderWatcher};
 use soundboars::midi::{
     Connection, MidiBinding, MidiControl, MidiDevice, MidiError, MidiInput, MidiPort, OnMessage,
 };
+use soundboars::record::{RecordEvent, RecordSource, Recorder};
 
 #[derive(Debug, Clone, PartialEq)]
 enum Call {
@@ -75,6 +77,11 @@ struct World {
     download_cookies: Vec<Option<BrowserCookies>>,
     cancelled_downloads: usize,
     download_events: Vec<DownloadEvent>,
+    /// The `(source, file)` of every started recording.
+    recordings: Vec<(RecordSource, PathBuf)>,
+    /// `"stop"` and `"cancel"`, in the order the recorder was told.
+    recorder_calls: Vec<&'static str>,
+    record_events: Vec<RecordEvent>,
 }
 
 #[derive(Clone, Default)]
@@ -274,6 +281,24 @@ impl Downloader for FakeDownloader {
     }
 }
 
+struct FakeRecorder(Shared);
+
+impl Recorder for FakeRecorder {
+    fn start(&mut self, source: &RecordSource, path: &Path) {
+        (self.0).with(|world| world.recordings.push((source.clone(), path.to_owned())));
+    }
+    fn stop(&mut self) {
+        self.0.with(|world| world.recorder_calls.push("stop"));
+    }
+    fn cancel(&mut self) {
+        self.0.with(|world| world.recorder_calls.push("cancel"));
+    }
+    fn poll(&mut self) -> Vec<RecordEvent> {
+        self.0
+            .with(|world| std::mem::take(&mut world.record_events))
+    }
+}
+
 /// Two tabs: `Memes` (Airhorn, Bruh) and `SFX` (Applause, Horn). Airhorn has a volume and a trim.
 /// One MIDI port, the MPD218.
 struct Setup {
@@ -363,6 +388,7 @@ impl Setup {
             hotkeys: Box::new(FakeHotkeys(self.shared.clone())),
             midi: Box::new(self.midi.clone()),
             downloader: Box::new(FakeDownloader(self.shared.clone())),
+            recorder: Box::new(FakeRecorder(self.shared.clone())),
         };
         let mut harness = Harness::builder()
             .with_size([1000.0, 700.0])
@@ -2770,4 +2796,131 @@ fn search_results_are_grouped_by_tab_and_category() {
         bottom_of(&harness, "Memes · Reactions")
             <= harness.get_by_label(&tile("Airhorn")).rect().top()
     );
+}
+
+// "Record sound", with a fake recorder.
+
+const RECORD_DIALOG: &str = "Record sound";
+const OPEN_RECORDER: &str = "🎤 Record";
+const RECORD: &str = "⏺ Record";
+
+fn report_recording(setup: &Setup, harness: &mut Harness<'_, AppWindows>, event: RecordEvent) {
+    setup.shared.with(|world| world.record_events.push(event));
+    harness.run_steps(STEPS);
+}
+
+fn recordings(setup: &Setup) -> Vec<(RecordSource, PathBuf)> {
+    setup.shared.with(|world| world.recordings.clone())
+}
+
+fn recorder_calls(setup: &Setup) -> Vec<&'static str> {
+    setup.shared.with(|world| world.recorder_calls.clone())
+}
+
+fn open_recorder(harness: &mut Harness<'_, AppWindows>) {
+    harness.get_by_label(OPEN_RECORDER).click();
+    harness.run_steps(STEPS);
+    assert!(harness.query_by_label(RECORD_DIALOG).is_some());
+}
+
+#[test]
+fn a_recording_is_saved_and_opens_in_the_editor() {
+    let setup = Setup::new();
+    let usb = Source {
+        node_id: 50,
+        name: "alsa_input.usb".to_owned(),
+        description: "USB Mic".to_owned(),
+        priority: 0,
+    };
+    setup
+        .shared
+        .with(|world| world.engine_events.push(EngineEvent::Sources(vec![usb])));
+    let mut harness = setup.start();
+    open_recorder(&mut harness);
+    assert_eq!(
+        harness.get_by_label("Record:").value().as_deref(),
+        Some("Default microphone")
+    );
+
+    harness.get_by_label("Record:").click();
+    harness.run_steps(STEPS);
+    harness.get_by_label("USB Mic").click();
+    harness.run_steps(STEPS);
+    let name = harness.get_by_label("Name:");
+    name.click();
+    name.type_text("Laugh");
+    harness.run_steps(STEPS);
+    harness.get_by_label(RECORD).click();
+    harness.run_steps(STEPS);
+
+    let device = RecordSource::Device {
+        name: "alsa_input.usb".to_owned(),
+        description: "USB Mic".to_owned(),
+    };
+    let file = setup.folder("Memes").join("Laugh.wav");
+    assert_eq!(recordings(&setup), [(device, file.clone())]);
+    let progress = RecordEvent::Progress {
+        level: 0.1,
+        length: Duration::from_millis(5_400),
+    };
+    report_recording(&setup, &mut harness, progress);
+    assert!(harness.query_by_label("⏺ 0:05").is_some());
+    assert!(harness.get_by_label("Name:").accesskit_node().is_disabled());
+
+    harness.get_by_label("⏹ Stop").click();
+    harness.run_steps(STEPS);
+    assert_eq!(recorder_calls(&setup), ["stop"]);
+    assert!(harness.query_by_label("Saving…").is_some());
+
+    // The folder watcher hasn't reported the new file yet.
+    fs::write(&file, b"").expect("write");
+    setup.shared.clear_calls();
+    report_recording(&setup, &mut harness, RecordEvent::Done(file.clone()));
+    assert!(harness.query_by_label(RECORD_DIALOG).is_none());
+    assert!(harness.query_by_label("Edit sound – Laugh.wav").is_some());
+    assert_eq!(setup.shared.calls(), [Call::LoadWaveform(file)]);
+}
+
+#[test]
+fn a_failed_recording_shows_why_and_can_be_tried_again() {
+    let setup = Setup::new();
+    let mut harness = setup.start();
+    open_recorder(&mut harness);
+    harness.get_by_label(RECORD).click();
+    harness.run_steps(STEPS);
+
+    let failed = RecordEvent::Failed("PipeWire: no target node".to_owned());
+    report_recording(&setup, &mut harness, failed);
+    assert!(
+        harness
+            .query_by_label("Failed: PipeWire: no target node")
+            .is_some()
+    );
+    harness.get_by_label("⟳ Try again").click();
+    harness.run_steps(STEPS);
+
+    let take = (
+        RecordSource::DefaultMicrophone,
+        setup.folder("Memes").join("Recording.wav"),
+    );
+    assert_eq!(recordings(&setup), [take.clone(), take]);
+}
+
+#[test]
+fn closing_the_record_dialog_drops_the_recording() {
+    let setup = Setup::new();
+    let mut harness = setup.start();
+    open_recorder(&mut harness);
+    harness.get_by_label(RECORD).click();
+    harness.run_steps(STEPS);
+    harness.get_by_label("Cancel").click();
+    harness.run_steps(STEPS);
+    assert!(harness.query_by_label(RECORD_DIALOG).is_none());
+    assert_eq!(recorder_calls(&setup), ["cancel"]);
+
+    open_recorder(&mut harness);
+    close_dialog(&mut harness);
+    harness.run_steps(STEPS);
+    assert!(harness.query_by_label(RECORD_DIALOG).is_none());
+    assert_eq!(recorder_calls(&setup), ["cancel", "cancel"]);
 }

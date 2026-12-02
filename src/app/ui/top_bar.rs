@@ -1,5 +1,5 @@
-//! One row with the title, the tabs, the board's view switches, "Add from URL" and Settings; the
-//! search below in a row of its own.
+//! One row with the title, the tabs, the board's view switches, "Add from URL", "Record" and
+//! Settings; the search below in a row of its own.
 
 use eframe::egui::{self, FontId, Margin};
 
@@ -19,6 +19,13 @@ pub fn show(ui: &mut egui::Ui, state: &AppState, actions: &mut Vec<Action>) {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button("⚙ Settings").clicked() {
                         actions.push(Action::ShowSettings(true));
+                    }
+                    if ui
+                        .button("🎤 Record")
+                        .on_hover_text("Record a sound from a microphone or what's playing")
+                        .clicked()
+                    {
+                        actions.push(Action::OpenRecorder);
                     }
                     url_import_button(ui, state, actions);
                     ui.separator();

@@ -24,11 +24,11 @@ use pw::types::ObjectType;
 use super::AudioError;
 use super::graph::{
     DEFAULT_SOURCE_KEY, Direction, Graph, LinkProps, NodeProps, PortProps, RECORDING_STREAM_CLASS,
-    RecordingApp, SOURCE_CLASSES, may_lose_metadata_updates, parse_default_node,
+    RecordingApp, SOURCE_CLASSES, Source, may_lose_metadata_updates, parse_default_node,
 };
 use super::link_plan::{NodeLink, choose_microphone, plan_links, plan_virtual_mic};
 use super::output::{INJECT, LOCAL, OutputStream, Render};
-use super::virtual_mic;
+use super::virtual_mic::{self, VIRTUAL_MIC_NODE_NAME};
 
 /// What the PipeWire thread reports back.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,6 +38,9 @@ pub enum Event {
     /// The description of the microphone the virtual microphone mixes in (the default source, see
     /// [`choose_microphone`]), `None` if there is none; sent whenever it changes.
     Microphone(Option<String>),
+    /// The input devices one can record from (sources other than the virtual microphone); sent
+    /// whenever they change.
+    Sources(Vec<Source>),
     /// An asynchronous PipeWire error, e.g. a link that couldn't be created.
     Error(String),
 }
@@ -406,6 +409,7 @@ struct State {
     default_source: Option<String>,
     published_apps: Vec<RecordingApp>,
     published_microphone: Option<String>,
+    published_sources: Vec<Source>,
     inject_node: Option<u32>,
     target: Target,
     virtual_mic: Option<VirtualMic>,
@@ -428,6 +432,7 @@ impl State {
             default_source: None,
             published_apps: Vec::new(),
             published_microphone: None,
+            published_sources: Vec::new(),
             inject_node: None,
             target: Target::None,
             virtual_mic: None,
@@ -539,6 +544,7 @@ impl State {
     fn graph_changed(&mut self) {
         self.publish_recording_apps();
         self.publish_microphone();
+        self.publish_sources();
         self.sync_links();
     }
 
@@ -549,6 +555,16 @@ impl State {
         if microphone != self.published_microphone {
             self.send(Event::Microphone(microphone.clone()));
             self.published_microphone = microphone;
+        }
+    }
+
+    fn publish_sources(&mut self) {
+        let sources: Vec<Source> = (self.graph.sources().into_iter())
+            .filter(|source| source.name != VIRTUAL_MIC_NODE_NAME)
+            .collect();
+        if sources != self.published_sources {
+            self.send(Event::Sources(sources.clone()));
+            self.published_sources = sources;
         }
     }
 

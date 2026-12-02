@@ -25,6 +25,8 @@ device in the call app and it carries your real microphone plus the sounds.
 - "Stop all" button, hotkey and MIDI binding.
 - Import sounds from YouTube or any other site yt-dlp supports, then trim them. Age-restricted or
   members-only videos work with your browser's cookies (see below).
+- Record sounds from your microphone, any other input device or what's playing on your speakers
+  (desktop audio) into a tab's folder as WAV, then trim them.
 
 ## Requirements
 
@@ -98,8 +100,8 @@ hl.bind("CTRL + F12", hl.dsp.global("me.maxjoehnk.soundboars:stop-all"))
 
 Older hyprlang configs: `bind = CTRL, F13, global, me.maxjoehnk.soundboars:play-airhorn`.
 
-Dialogs open as their own windows. Settings, Rename sound, New/Rename category and Add sound from
-URL have a fixed size, which Hyprland floats on its own. "Edit sound" can be resized; to float it as well:
+Dialogs open as their own windows. Settings, Rename sound, New/Rename category, Add sound from URL
+and Record sound have a fixed size, which Hyprland floats on its own. "Edit sound" can be resized; to float it as well:
 
 ```lua
 hl.window_rule({

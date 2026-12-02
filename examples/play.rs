@@ -138,6 +138,7 @@ fn wait_until_finished(engine: &AudioEngine) -> anyhow::Result<()> {
             EngineEvent::Error(message) => println!("Error: {message}"),
             EngineEvent::RecordingApps(_)
             | EngineEvent::Microphone(_)
+            | EngineEvent::Sources(_)
             | EngineEvent::Waveform { .. } => {}
         }
     }

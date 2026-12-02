@@ -9,6 +9,7 @@ mod clip_widget;
 mod dialog;
 mod hotkey_section;
 mod midi_section;
+mod record;
 mod rename;
 mod sections;
 mod settings;
@@ -36,6 +37,7 @@ pub enum View {
     UrlImport,
     Rename,
     Category,
+    Record,
 }
 
 /// Draws the window `view` (a closed dialog draws nothing).
@@ -48,6 +50,7 @@ pub fn draw(ui: &mut egui::Ui, state: &AppState, view: View) -> Vec<Action> {
         View::UrlImport => url_import::body(ui, state, &mut actions),
         View::Rename => rename::body(ui, state, &mut actions),
         View::Category => category_dialog::body(ui, state, &mut actions),
+        View::Record => record::body(ui, state, &mut actions),
     }
     actions
 }
@@ -60,6 +63,7 @@ pub fn dialogs(state: &AppState) -> Vec<Dialog> {
         url_import::dialog(state),
         rename::dialog(state),
         category_dialog::dialog(state),
+        record::dialog(state),
     ]
     .into_iter()
     .flatten()

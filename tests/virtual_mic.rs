@@ -6,14 +6,14 @@
 
 mod common;
 
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command};
+use std::process::Command;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use common::{
-    FAKE_BINARY, Recorder, TIMEOUT, links_from, node_listing, port_names, same_channel, temp_wav,
-    tone_amplitude, wait_for_app, wait_for_links, wait_for_node, wait_for_node_gone,
+    FAKE_BINARY, FakeMic, Recorder, TIMEOUT, links_from, node_listing, port_names, same_channel,
+    sine_wav, temp_wav, tone_amplitude, wait_for_app, wait_for_links, wait_for_node,
+    wait_for_node_gone,
 };
 use soundboars::audio::sine::Sine;
 use soundboars::audio::{
@@ -209,58 +209,4 @@ fn is_default_source(name: &str) -> bool {
         .output()
         .expect("pw-metadata is installed");
     String::from_utf8_lossy(&output.stdout).contains(&format!("\"name\":\"{name}\""))
-}
-
-/// A microphone made of `pw-cat` playing a WAV file as an `Audio/Source` node (mono, so its one
-/// port goes to both channels of the virtual mic).
-struct FakeMic(Child);
-
-impl FakeMic {
-    fn start(name: &str, description: &str, wav: &Path) -> Self {
-        let properties = format!(
-            "{{ media.class = Audio/Source node.name = {name} \
-               node.description = \"{description}\" node.autoconnect = false }}"
-        );
-        let child = Command::new("pw-cat")
-            .args(["--playback", "--channels", "1", "-P", &properties])
-            .arg(wav)
-            .spawn()
-            .expect("pw-cat is installed");
-        Self(child)
-    }
-}
-
-impl Drop for FakeMic {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
-/// A 16-bit mono WAV file with a minute of a `frequency` Hz sine at a quarter of full scale.
-fn sine_wav(name: &str, frequency: f32) -> PathBuf {
-    let frames = SAMPLE_RATE as usize * 60;
-    let data: Vec<u8> = (0..frames)
-        .flat_map(|frame| {
-            let phase = 2.0 * std::f32::consts::PI * frequency * frame as f32 / SAMPLE_RATE as f32;
-            ((phase.sin() * 0.25 * f32::from(i16::MAX)) as i16).to_le_bytes()
-        })
-        .collect();
-    let mut wav = Vec::with_capacity(44 + data.len());
-    wav.extend_from_slice(b"RIFF");
-    wav.extend_from_slice(&(36 + data.len() as u32).to_le_bytes());
-    wav.extend_from_slice(b"WAVEfmt ");
-    wav.extend_from_slice(&16_u32.to_le_bytes());
-    wav.extend_from_slice(&1_u16.to_le_bytes()); // PCM
-    wav.extend_from_slice(&1_u16.to_le_bytes()); // mono
-    wav.extend_from_slice(&SAMPLE_RATE.to_le_bytes());
-    wav.extend_from_slice(&(SAMPLE_RATE * 2).to_le_bytes());
-    wav.extend_from_slice(&2_u16.to_le_bytes());
-    wav.extend_from_slice(&16_u16.to_le_bytes());
-    wav.extend_from_slice(b"data");
-    wav.extend_from_slice(&(data.len() as u32).to_le_bytes());
-    wav.extend_from_slice(&data);
-    let path = temp_wav(name);
-    std::fs::write(&path, wav).expect("write the microphone's WAV file");
-    path
 }

@@ -18,6 +18,8 @@ use super::format::{CHANNELS, SAMPLE_RATE};
 
 pub const INJECT_NODE_NAME: &str = "soundboars-inject";
 pub const LOCAL_NODE_NAME: &str = "soundboars-local";
+/// The capture stream of a recording (`record::pipewire`); never a target to inject into.
+pub const RECORDER_NODE_NAME: &str = "soundboars-recorder";
 
 /// What sets the output streams apart.
 #[derive(Debug, Clone, Copy)]
@@ -97,7 +99,7 @@ fn stream_properties(config: StreamConfig) -> pw::properties::PropertiesBox {
 }
 
 /// The only format we offer: F32 interleaved stereo (FL, FR) at 48 kHz.
-fn format_pod() -> Result<Vec<u8>, AudioError> {
+pub(crate) fn format_pod() -> Result<Vec<u8>, AudioError> {
     let mut info = AudioInfoRaw::new();
     info.set_format(AudioFormat::F32LE);
     info.set_rate(SAMPLE_RATE);

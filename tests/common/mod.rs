@@ -152,7 +152,7 @@ pub fn wait_for_app(events: &mpsc::Receiver<Event>, binary: &str) -> RecordingAp
                     return app;
                 }
             }
-            Ok(Event::Microphone(_)) => {}
+            Ok(Event::Microphone(_) | Event::Sources(_)) => {}
             Ok(Event::Error(message)) => panic!("PipeWire error: {message}"),
             Err(_) => panic!("{binary} did not show up as a recording app"),
         }
@@ -324,4 +324,58 @@ pub fn assert_tone(what: &str, samples: &[f32], frequency: f32, min_seconds: f32
         (frequency - 10.0..frequency + 10.0).contains(&measured),
         "{what}: recorded {measured} Hz"
     );
+}
+
+/// A microphone made of `pw-cat` playing a WAV file as an `Audio/Source` node (mono, so its one
+/// port goes to both channels of what records it).
+pub struct FakeMic(Child);
+
+impl FakeMic {
+    pub fn start(name: &str, description: &str, wav: &Path) -> Self {
+        let properties = format!(
+            "{{ media.class = Audio/Source node.name = {name} \
+               node.description = \"{description}\" node.autoconnect = false }}"
+        );
+        let child = Command::new("pw-cat")
+            .args(["--playback", "--channels", "1", "-P", &properties])
+            .arg(wav)
+            .spawn()
+            .expect("pw-cat is installed");
+        Self(child)
+    }
+}
+
+impl Drop for FakeMic {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// A 16-bit mono WAV file with a minute of a `frequency` Hz sine at a quarter of full scale.
+pub fn sine_wav(name: &str, frequency: f32) -> PathBuf {
+    let frames = SAMPLE_RATE as usize * 60;
+    let data: Vec<u8> = (0..frames)
+        .flat_map(|frame| {
+            let phase = 2.0 * std::f32::consts::PI * frequency * frame as f32 / SAMPLE_RATE as f32;
+            ((phase.sin() * 0.25 * f32::from(i16::MAX)) as i16).to_le_bytes()
+        })
+        .collect();
+    let mut wav = Vec::with_capacity(44 + data.len());
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36 + data.len() as u32).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16_u32.to_le_bytes());
+    wav.extend_from_slice(&1_u16.to_le_bytes()); // PCM
+    wav.extend_from_slice(&1_u16.to_le_bytes()); // mono
+    wav.extend_from_slice(&SAMPLE_RATE.to_le_bytes());
+    wav.extend_from_slice(&(SAMPLE_RATE * 2).to_le_bytes());
+    wav.extend_from_slice(&2_u16.to_le_bytes());
+    wav.extend_from_slice(&16_u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    wav.extend_from_slice(&data);
+    let path = temp_wav(name);
+    std::fs::write(&path, wav).expect("write the microphone's WAV file");
+    path
 }

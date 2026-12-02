@@ -36,6 +36,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # Parses the JSON values of PipeWire's `default` metadata (which node is the default source).
 serde_json = "1"
+hound = "3"
 
 [dev-dependencies]
 egui_kittest = { version = "0.37", features = ["eframe"] }
