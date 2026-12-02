@@ -16,10 +16,7 @@ pub fn show(ui: &mut egui::Ui, state: &AppState, clip: &ClipId, actions: &mut Ve
     item("✏ Edit…", Action::EditSound);
     item("Rename…", Action::RenameSound);
     item("Duplicate", Action::DuplicateClip);
-    // The file's own clip goes away with the file.
-    if clip.clip != 0 {
-        item("Delete clip", Action::DeleteClip);
-    }
+    item("🗑 Delete…", Action::DeleteClip);
     ui.separator();
     category_menu(ui, state, clip, actions);
     ui.separator();

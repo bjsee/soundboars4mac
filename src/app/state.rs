@@ -12,6 +12,7 @@ use crate::library::Library;
 use super::categories::Pane;
 use super::category_dialog::CategoryDialog;
 use super::clips::{ClipId, default_name, file_stem};
+use super::delete::DeleteDialog;
 use super::midi::MidiState;
 use super::recording::RecordDialog;
 use super::rename::Rename;
@@ -55,6 +56,8 @@ pub struct AppState {
     pub url_import: Option<UrlImport>,
     /// Why sounds can't be added from URLs (e.g. yt-dlp isn't installed).
     pub url_import_unavailable: Option<String>,
+    /// The "Delete sound" window, while open.
+    pub delete: Option<DeleteDialog>,
     /// The "Record sound" window, while open.
     pub record: Option<RecordDialog>,
     /// The input devices one can record from.
@@ -85,6 +88,7 @@ impl AppState {
             midi: MidiState::default(),
             url_import: None,
             url_import_unavailable: None,
+            delete: None,
             record: None,
             input_devices: Vec::new(),
         }

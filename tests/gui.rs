@@ -27,6 +27,7 @@ use soundboars::hotkeys::{
     BackendKind, BindHint, Binding, Capabilities, EventSink, Hotkey, HotkeyBackend, HotkeyEvent,
 };
 use soundboars::import::{Browser, BrowserCookies, DownloadEvent, Downloader, Stage};
+use soundboars::library::trash::{Trash, TrashError};
 use soundboars::library::watch::{FolderEvent, FolderWatcher};
 use soundboars::midi::{
     Connection, MidiBinding, MidiControl, MidiDevice, MidiError, MidiInput, MidiPort, OnMessage,
@@ -82,6 +83,10 @@ struct World {
     /// `"stop"` and `"cancel"`, in the order the recorder was told.
     recorder_calls: Vec<&'static str>,
     record_events: Vec<RecordEvent>,
+    /// Every file moved to the (fake) trash.
+    trashed: Vec<PathBuf>,
+    /// Why trashing fails, if it should.
+    trash_error: Option<String>,
 }
 
 #[derive(Clone, Default)]
@@ -299,6 +304,20 @@ impl Recorder for FakeRecorder {
     }
 }
 
+/// Removes the file like the real trash would, or fails with `World::trash_error`.
+struct FakeTrash(Shared);
+
+impl Trash for FakeTrash {
+    fn trash(&self, path: &Path) -> Result<(), TrashError> {
+        if let Some(error) = self.0.with(|world| world.trash_error.clone()) {
+            return Err(TrashError::new(error));
+        }
+        fs::remove_file(path).expect("the trashed file exists");
+        self.0.with(|world| world.trashed.push(path.to_owned()));
+        Ok(())
+    }
+}
+
 /// Two tabs: `Memes` (Airhorn, Bruh) and `SFX` (Applause, Horn). Airhorn has a volume and a trim.
 /// One MIDI port, the MPD218.
 struct Setup {
@@ -389,6 +408,7 @@ impl Setup {
             midi: Box::new(self.midi.clone()),
             downloader: Box::new(FakeDownloader(self.shared.clone())),
             recorder: Box::new(FakeRecorder(self.shared.clone())),
+            trash: Box::new(FakeTrash(self.shared.clone())),
         };
         let mut harness = Harness::builder()
             .with_size([1000.0, 700.0])
@@ -1045,6 +1065,17 @@ fn tile_menu(harness: &mut Harness<'_, AppWindows>, name: &str, item: &str) {
     harness.run();
 }
 
+/// Deletes the tile labelled `name` through its menu and the "Delete sound" window.
+fn delete_tile(harness: &mut Harness<'_, AppWindows>, name: &str) {
+    tile_menu(harness, name, DELETE_ITEM);
+    harness.get_by_label(DELETE).click();
+    harness.run();
+}
+
+const DELETE_ITEM: &str = "🗑 Delete…";
+const DELETE: &str = "🗑 Delete";
+const DELETE_DIALOG: &str = "Delete sound";
+
 /// Clicks the tile labelled `name` and returns what it played.
 fn click_tile(setup: &Setup, harness: &mut Harness<'_, AppWindows>, name: &str) -> Vec<Call> {
     setup.shared.clear_calls();
@@ -1154,18 +1185,7 @@ fn deleting_a_clip_removes_its_tile_and_its_global_shortcut() {
             binding("play-airhorn-2", "Play Intro", None),
         ]
     );
-    harness
-        .get_by_label_contains(&tile("Airhorn"))
-        .click_secondary();
-    harness.run();
-    assert!(
-        harness.query_by_label("Delete clip").is_none(),
-        "the file's own clip can't be deleted"
-    );
-    harness.key_press(Key::Escape);
-    harness.run();
-
-    tile_menu(&mut harness, "Intro", "Delete clip");
+    delete_tile(&mut harness, "Intro");
 
     assert!(harness.query_by_label_contains("Intro\n").is_none());
     assert!(harness.query_by_label(&tile("Airhorn")).is_some());
@@ -1204,7 +1224,7 @@ fn deleting_the_clip_open_in_the_editor_closes_it() {
     assert!(harness.query_by_label(EDITOR).is_some());
     assert_eq!(harness.get_by_label("Name:").value().as_deref(), Some("D"));
 
-    tile_menu(&mut harness, "D", "Delete clip");
+    delete_tile(&mut harness, "D");
 
     assert!(harness.query_by_label(EDITOR).is_none());
     let names: Vec<Option<String>> = (saved_airhorn(&setup).clips.into_iter())
@@ -2406,7 +2426,7 @@ fn deleting_the_clip_being_renamed_closes_the_rename_dialog() {
         Some("C"),
         "replaces the one for D"
     );
-    tile_menu(&mut harness, "C", "Delete clip");
+    delete_tile(&mut harness, "C");
 
     assert!(harness.query_by_label(RENAME).is_none());
 }
@@ -2923,4 +2943,86 @@ fn closing_the_record_dialog_drops_the_recording() {
     harness.run_steps(STEPS);
     assert!(harness.query_by_label(RECORD_DIALOG).is_none());
     assert_eq!(recorder_calls(&setup), ["cancel", "cancel"]);
+}
+
+// Deleting sounds, with a fake trash.
+
+fn trashed(setup: &Setup) -> Vec<PathBuf> {
+    setup.shared.with(|world| world.trashed.clone())
+}
+
+#[test]
+fn deleting_the_last_clip_of_a_file_moves_it_to_the_trash() {
+    let setup = Setup::new();
+    let mut harness = setup.start();
+    tile_menu(&mut harness, "Bruh", DELETE_ITEM);
+    assert!(harness.query_by_label(DELETE_DIALOG).is_some());
+    assert!(
+        harness
+            .query_by_label("Its file “Bruh.wav” is moved to the trash.")
+            .is_some()
+    );
+
+    harness.get_by_label("Cancel").click();
+    harness.run();
+    assert!(harness.query_by_label(DELETE_DIALOG).is_none());
+    assert_eq!(trashed(&setup), Vec::<PathBuf>::new());
+
+    delete_tile(&mut harness, "Bruh");
+
+    let bruh = setup.folder("Memes").join("Bruh.wav");
+    assert_eq!(trashed(&setup), [bruh]);
+    assert!(harness.query_by_label(DELETE_DIALOG).is_none());
+    assert!(harness.query_by_label(&tile("Bruh")).is_none());
+    assert!(harness.query_by_label(&tile("Airhorn")).is_some());
+}
+
+#[test]
+fn deleting_a_files_own_clip_keeps_the_file_for_its_copies() {
+    let setup = Setup::new().with_config(|config| {
+        let airhorn = config.tabs[0].sounds.get_mut("Airhorn.wav");
+        airhorn.expect("configured").clips.push(ClipConfig {
+            id: 1,
+            config: SoundConfig {
+                name: Some("Intro".to_owned()),
+                ..SoundConfig::default()
+            },
+        });
+    });
+    let mut harness = setup.start();
+    tile_menu(&mut harness, "Airhorn", DELETE_ITEM);
+    assert!(
+        harness
+            .query_by_label("The file “Airhorn.wav” and its other clips stay.")
+            .is_some()
+    );
+    harness.get_by_label(DELETE).click();
+    harness.run();
+
+    assert_eq!(trashed(&setup), Vec::<PathBuf>::new());
+    assert!(harness.query_by_label(&tile("Airhorn")).is_none());
+    assert!(harness.query_by_label_contains("Intro\n").is_some());
+    let airhorn = saved_airhorn(&setup);
+    assert_eq!(airhorn.name.as_deref(), Some("Intro"));
+    assert!(airhorn.clips.is_empty());
+}
+
+#[test]
+fn a_file_that_cant_be_trashed_stays_with_its_config() {
+    let setup = Setup::new();
+    setup
+        .shared
+        .with(|world| world.trash_error = Some("no trash on this file system".to_owned()));
+    let mut harness = setup.start();
+    let before = setup.config();
+
+    delete_tile(&mut harness, "Airhorn");
+
+    assert!(
+        harness
+            .query_by_label_contains("no trash on this file system")
+            .is_some()
+    );
+    assert!(harness.query_by_label(&tile("Airhorn")).is_some());
+    assert_eq!(setup.config(), before);
 }

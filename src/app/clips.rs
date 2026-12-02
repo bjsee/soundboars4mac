@@ -100,22 +100,43 @@ impl AppState {
         Some(copy)
     }
 
-    /// Removes one of the more clips of a file (also from its tab's order); returns whether it did. The file's own clip stays
-    /// as long as the file is in the folder.
-    pub fn delete_clip(&mut self, clip: &ClipId) -> bool {
-        if clip.clip == 0 {
-            return false;
+    /// Removes `clip` from a file that has more clips (also from its tab's order). If it's the
+    /// file's own clip, the lowest-numbered more clip takes its place: its metadata moves over (its
+    /// name too, so it keeps showing as before) and so does its spot in the order. Returns the
+    /// clips that are gone: `clip`, and the moved clip's old id; empty if nothing changed (e.g. for
+    /// the last clip of a file, which goes only with the file).
+    pub fn delete_clip(&mut self, clip: &ClipId) -> Vec<ClipId> {
+        if self.clips_of(&clip.path).len() < 2 || self.sound_config(clip).is_none() {
+            return Vec::new();
         }
-        let Some(file) = self.sound_config_mut(&ClipId::file(&clip.path)) else {
-            return false;
+        if clip.clip != 0 {
+            if let Some(file) = self.sound_config_mut(&ClipId::file(&clip.path)) {
+                file.clips.retain(|extra| extra.id != clip.clip);
+            }
+            self.forget_order(clip);
+            return vec![clip.clone()];
+        }
+        let Some(moved) = self.promote_lowest_clip(&clip.path) else {
+            return Vec::new();
         };
-        let before = file.clips.len();
-        file.clips.retain(|extra| extra.id != clip.clip);
-        if file.clips.len() == before {
-            return false;
-        }
         self.forget_order(clip);
-        true
+        self.rename_in_order(&moved, clip);
+        vec![clip.clone(), moved]
+    }
+
+    /// Makes the lowest-numbered more clip of the file at `path` its own clip, replacing the
+    /// file's own clip's metadata. Returns the moved clip under its old id.
+    fn promote_lowest_clip(&mut self, path: &Path) -> Option<ClipId> {
+        let stem = file_stem(path);
+        let file = self.sound_config_mut(&ClipId::file(path))?;
+        let lowest = (0..file.clips.len()).min_by_key(|&index| file.clips[index].id)?;
+        let promoted = file.clips.remove(lowest);
+        let mut config = promoted.config;
+        // Its default name would become the file's.
+        config.name = (config.name).or_else(|| Some(default_name(&stem, promoted.id)));
+        config.clips = std::mem::take(&mut file.clips);
+        *file = config;
+        Some(ClipId::new(path, promoted.id))
     }
 }
 
@@ -223,7 +244,7 @@ mod tests {
         let of_copy = f.state.duplicate_clip(&f.clip(1)).expect("duplicated");
         assert_eq!(f.state.display_name(&of_copy), "Airhorn (2) (2)");
 
-        assert!(f.state.delete_clip(&f.clip(1)));
+        assert_eq!(f.state.delete_clip(&f.clip(1)), [f.clip(1)]);
         let after_delete = f.state.duplicate_clip(&f.clip(0)).expect("duplicated");
         assert_eq!(
             after_delete,
@@ -249,21 +270,65 @@ mod tests {
             f.state.config.tabs[0].order,
             ["Bruh.wav", "Airhorn.wav", "Airhorn.wav#1", "Airhorn.wav#5"].map(ClipKey::from)
         );
-        assert!(f.state.delete_clip(&copy));
+        assert_eq!(f.state.delete_clip(&copy), [copy]);
         assert_eq!(f.state.config.tabs[0].order, order, "stale #5 stays");
     }
 
     #[test]
-    fn only_more_clips_can_be_deleted() {
+    fn the_last_clip_of_a_file_is_not_deleted_alone() {
         let mut f = fixture();
         f.state.duplicate_clip(&f.clip(0));
-        assert!(!f.state.delete_clip(&f.clip(0)), "the file's own clip");
-        assert!(!f.state.delete_clip(&f.clip(7)), "no such clip");
-        assert!(f.state.delete_clip(&f.clip(1)));
+        assert_eq!(f.state.delete_clip(&f.clip(7)), [], "no such clip");
+        assert_eq!(f.state.delete_clip(&f.clip(1)), [f.clip(1)]);
         assert_eq!(f.state.sound_config(&f.clip(1)), None);
         assert_eq!(f.state.clips_of(&f.clip(0).path), [f.clip(0)]);
+        assert_eq!(f.state.delete_clip(&f.clip(0)), [], "goes with the file");
+        assert!(f.state.sound_config(&f.clip(0)).is_some());
         let gone = ClipId::new("/gone.wav", 1);
         assert!(f.state.duplicate_clip(&gone).is_none());
-        assert!(!f.state.delete_clip(&gone));
+        assert_eq!(f.state.delete_clip(&gone), []);
+    }
+
+    #[test]
+    fn deleting_the_files_own_clip_moves_the_lowest_copy_into_its_place() {
+        let mut f = fixture();
+        fs::write(f.dir.path().join("Bruh.wav"), b"").expect("write");
+        f.state.library.changed(&f.dir.path().join("Bruh.wav"));
+        let unnamed = f.state.duplicate_clip(&f.clip(0)).expect("duplicated");
+        let named = f.state.duplicate_clip(&f.clip(0)).expect("duplicated");
+        (f.state.sound_config_mut(&unnamed).expect("copy")).name = None;
+        (f.state.sound_config_mut(&named).expect("copy")).color = "red".parse().ok();
+        f.state.config.tabs[0].order =
+            ["Airhorn.wav", "Bruh.wav", "Airhorn.wav#2", "Airhorn.wav#1"]
+                .map(ClipKey::from)
+                .to_vec();
+
+        assert_eq!(f.state.delete_clip(&f.clip(0)), [f.clip(0), f.clip(1)]);
+
+        let own = f
+            .state
+            .sound_config(&f.clip(0))
+            .expect("the file's own clip");
+        assert_eq!(
+            own.name.as_deref(),
+            Some("Airhorn (2)"),
+            "keeps its shown name"
+        );
+        assert_eq!(
+            (own.volume, own.start_ms),
+            (0.5, 100),
+            "copied from the original"
+        );
+        assert_eq!(own.shortcut_id, None, "copies have no triggers");
+        assert_eq!(f.state.clips_of(&f.clip(0).path), [f.clip(0), f.clip(2)]);
+        assert_eq!(
+            f.state.sound_config(&f.clip(2)).and_then(|copy| copy.color),
+            "red".parse().ok()
+        );
+        assert_eq!(
+            f.state.config.tabs[0].order,
+            ["Bruh.wav", "Airhorn.wav#2", "Airhorn.wav"].map(ClipKey::from),
+            "the moved clip keeps its spot"
+        );
     }
 }

@@ -20,6 +20,8 @@ device in the call app and it carries your real microphone plus the sounds.
   and category.
 - Duplicate a sound to use different parts of one file as separate clips, each with its own
   name, trim, volume, color, hotkey and MIDI binding.
+- Delete sounds from the board: a clip of a file with more clips only goes from the board; the
+  last one moves the file to the trash (after asking).
 - Global hotkeys (XDG GlobalShortcuts portal or X11) and MIDI controllers (learn mode, hotplug).
   Both work while the window is hidden or on another workspace.
 - "Stop all" button, hotkey and MIDI binding.
@@ -100,8 +102,9 @@ hl.bind("CTRL + F12", hl.dsp.global("me.maxjoehnk.soundboars:stop-all"))
 
 Older hyprlang configs: `bind = CTRL, F13, global, me.maxjoehnk.soundboars:play-airhorn`.
 
-Dialogs open as their own windows. Settings, Rename sound, New/Rename category, Add sound from URL
-and Record sound have a fixed size, which Hyprland floats on its own. "Edit sound" can be resized; to float it as well:
+Dialogs open as their own windows. Settings, Rename sound, New/Rename category, Add sound from
+URL, Record sound and Delete sound have a fixed size, which Hyprland floats on its own. "Edit
+sound" can be resized; to float it as well:
 
 ```lua
 hl.window_rule({

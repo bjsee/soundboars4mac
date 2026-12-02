@@ -145,7 +145,7 @@ scripts/in-container.sh scripts/test-headless.sh run cargo run --example play   
   count, full decode as fallback); tiles show the trimmed length (`SoundConfig::trimmed_length`).
 - `app`: `App` owns `AppState` (pure, unit-tested logic: visible clips, play requests, progress)
   plus `Services` (`AudioBackend` = `AudioEngine` or a fake, `FolderWatcher`, `FolderPicker`,
-  `ConfigStore`, `Downloader`, `HotkeyBackends`, `MidiInput`). `App::new(services, ctx)` starts
+  `ConfigStore`, `Downloader`, `Recorder`, `HotkeyBackends`, `MidiInput`, `library::trash::Trash`). `App::new(services, ctx)` starts
   the background threads with `ctx.request_repaint` as their wake-up. `AppWindows(Arc<Mutex<App>>)`
   is the `eframe::App`: the main window and every open dialog are drawn in passes of their own over
   the shared `App` (`App::frame(ui, View)`: `poll()` services → `ui::draw(&AppState, view) ->
@@ -167,8 +167,13 @@ scripts/in-container.sh scripts/test-headless.sh run cargo run --example play   
   it (actions, play requests, progress, editor, hotkey/MIDI targets); things about the file stay
   path-based (decode cache, preload, durations, waveform, folder events). "Duplicate" adds a clip
   with the source's name (numbered), color, volume and trim but no triggers, and opens it in the
-  editor; it stays only if the editor is saved (`SoundEditor::unsaved_copy`). "Delete clip" exists
-  only for extra clips. A clip's display name is its `name`, else the file stem (extra clips:
+  editor; it stays only if the editor is saved (`SoundEditor::unsaved_copy`). "🗑 Delete…" (every
+  clip) asks in the "Delete sound" window (`app/delete.rs`, `ui/delete.rs`; always, Esc/close
+  cancels): a clip of a file with more clips only leaves the config (`AppState::delete_clip`;
+  deleting the file's own clip moves the lowest-numbered extra clip into its place, with its shown
+  name and its spot in the order); the last clip moves the file to the desktop trash
+  (`library::trash::SystemTrash`, the `trash` crate; a fake in tests) and drops its config and order
+  entries (`forget_file`). A failed trash shows the error and changes nothing. A clip's display name is its `name`, else the file stem (extra clips:
   `"<stem> (<id+1>)"`); search matches display names and file stems.
 - Look (`ui/style.rs`, applied to both themes in `App::new`): egui's default visuals plus more
   spacing (item spacing 10×8, button padding 10×5, 26 px widgets, 13.5 px body text, 3 px corners),
@@ -199,7 +204,7 @@ scripts/in-container.sh scripts/test-headless.sh run cargo run --example play   
   the tab's order filtered. In the sections layout a clip dropped onto a clip of another category
   also joins it (`SetCategory` before `MoveClip`); dropping onto a section header or pane entry
   (`ui/sections.rs::drop_target`) only sets the category. "Sort by name" clears the order.
-  Clip menu (`ui::clip_menu`): Edit…, Rename…, Duplicate, Delete clip, Category ▸ (the tab's
+  Clip menu (`ui::clip_menu`): Edit…, Rename…, Duplicate, Delete…, Category ▸ (the tab's
   categories, Uncategorized, ➕ New category… which takes the clip along), color swatches + custom
   color, Sort by name. Category menu (`ui::sections::category_menu`, on a header's right-click and
   "…" button, and a pane entry's right-click): Rename…, Move up/down, Delete category (its sounds
@@ -217,7 +222,7 @@ scripts/in-container.sh scripts/test-headless.sh run cargo run --example play   
   window's close button arrives as `dialog::close_requested(ui)` — treat it as Cancel. When a
   dialog's state goes away, `close_if_gone` closes its window from its own pass (needs the eframe
   patch). Non-resizable dialogs (Settings, Rename sound, New/Rename category, Add sound from URL,
-  Record sound) get min = max size, which makes Hyprland/sway float them, and scroll content that doesn't fit;
+  Record sound, Delete sound) get min = max size, which makes Hyprland/sway float them, and scroll content that doesn't fit;
   "Edit sound" stays resizable. Kittest embeds viewports as `egui::Window`s (a dialog's title is its label there).
   Adjust `size` when adding content. Opening a *new* dialog still needs a main-window pass.
 - "Rename sound" (`app/rename.rs` state, `app/ui/rename.rs`): opened by `Action::RenameSound(clip)`
@@ -368,7 +373,7 @@ scripts/in-container.sh scripts/test-headless.sh run cargo run --example play   
 winit 0.30 never sets an `xdg_toplevel` parent on Wayland, so tiling compositors don't know our
 dialogs are dialogs. Hyprland (`suggestsFloat = parent || min size == max size`, checked in
 0.57.2's source) and sway float fixed-size windows, so the non-resizable dialogs (Settings, Rename
-sound, New/Rename category, Add sound from URL, Record sound) float on their own (verified on a headless sway). "Edit sound" is
+sound, New/Rename category, Add sound from URL, Record sound, Delete sound) float on their own (verified on a headless sway). "Edit sound" is
 resizable and needs a rule by app ID (`me.maxjoehnk.soundboars`) and initial title. Hyprland ≥ 0.55
 (Lua config, [wiki](https://wiki.hypr.land/0.57.0/configuring/core/rules/window-rules/); RE2
 regex):

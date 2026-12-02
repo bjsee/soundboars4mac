@@ -36,7 +36,10 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # Parses the JSON values of PipeWire's `default` metadata (which node is the default source).
 serde_json = "1"
+# Recordings are written as WAV.
 hound = "3"
+# Deleted sounds go to the desktop's trash.
+trash = "5"
 
 [dev-dependencies]
 egui_kittest = { version = "0.37", features = ["eframe"] }

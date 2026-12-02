@@ -7,6 +7,7 @@ mod categories;
 mod category_dialog;
 mod clips;
 mod colors;
+mod delete;
 mod hotkeys;
 mod midi;
 mod order;
@@ -35,6 +36,7 @@ use crate::config::{
 use crate::hotkeys::{BackendKind, Hotkey};
 use crate::import::{BrowserCookies, DownloadEvent, Downloader};
 use crate::library::durations::DurationProbe;
+use crate::library::trash::Trash;
 use crate::library::watch::{FolderEvent, FolderWatcher};
 use crate::midi::{HOTPLUG_POLL, MidiEvent, MidiInput, MidiService, MidiTrigger};
 use crate::record::{RecordEvent, Recorder};
@@ -42,6 +44,7 @@ use crate::record::{RecordEvent, Recorder};
 pub use categories::{Group, Pane};
 pub use category_dialog::{CategoryDialog, CategoryDialogAction};
 pub use clips::ClipId;
+pub use delete::{DeleteAction, DeleteDialog};
 pub use hotkeys::STOP_ALL_ID;
 pub use midi::{LearnTarget, MidiAction, MidiState};
 pub use recording::{RecordAction, RecordDialog, RecordStatus, record_sources};
@@ -94,8 +97,9 @@ pub enum Action {
     /// Adds a clip of the same file, copying this one's name, volume and trim (not its
     /// triggers), and opens it in the "Edit sound" window to rename and trim it.
     DuplicateClip(ClipId),
-    /// Removes one of the more clips of a file (not the file's own).
+    /// Opens the "Delete sound" window for this clip.
     DeleteClip(ClipId),
+    Delete(DeleteAction),
     /// Colors the clip's tile; `None` is the theme's default.
     SetColor(ClipId, Option<TileColor>),
     /// Moves the dragged tile right before (or `after`) the `target` tile of the same tab.
@@ -196,6 +200,7 @@ pub struct Services {
     pub midi: Box<dyn MidiInput>,
     pub downloader: Box<dyn Downloader>,
     pub recorder: Box<dyn Recorder>,
+    pub trash: Box<dyn Trash>,
 }
 
 pub struct App {
@@ -211,6 +216,7 @@ pub struct App {
     store: ConfigStore,
     downloader: Box<dyn Downloader>,
     recorder: Box<dyn Recorder>,
+    trash: Box<dyn Trash>,
     /// Measures the sounds for their tiles; `None` if its thread couldn't start.
     durations: Option<DurationProbe>,
     /// The config changed and hasn't been saved yet.
@@ -264,6 +270,7 @@ impl App {
             store: services.config,
             downloader: services.downloader,
             recorder: services.recorder,
+            trash: services.trash,
             durations: start_duration_probe(),
             unsaved: false,
             applied_theme: None,
@@ -359,7 +366,9 @@ impl App {
             Action::RenameSound(clip) => self.rename_sound(&clip),
             Action::Rename(action) => self.rename_action(action),
             Action::DuplicateClip(clip) => self.duplicate_clip(&clip),
-            Action::DeleteClip(clip) => self.delete_clip(&clip),
+            Action::DeleteClip(clip) => self.state.delete = Some(DeleteDialog { clip }),
+            Action::Delete(DeleteAction::Confirm) => self.delete_confirmed(),
+            Action::Delete(DeleteAction::Close) => self.state.delete = None,
             Action::SetColor(clip, color) => self.unsaved |= self.state.set_color(&clip, color),
             Action::MoveClip {
                 dragged,
@@ -619,21 +628,46 @@ impl App {
         }
     }
 
-    /// Removes the clip, closing the editor and the rename window if they're open on it.
-    fn delete_clip(&mut self, clip: &ClipId) {
-        if !self.state.delete_clip(clip) {
+    /// Deletes the clip the "Delete sound" window asked about: only the clip if its file has
+    /// more, else the file (to the trash) with it.
+    fn delete_confirmed(&mut self) {
+        let Some(DeleteDialog { clip }) = self.state.delete.take() else {
+            return;
+        };
+        if self.state.deletes_file(&clip) {
+            self.delete_file(&clip.path);
+        } else {
+            let gone = self.state.delete_clip(&clip);
+            self.unsaved |= !gone.is_empty();
+            self.close_windows_on(|open| gone.contains(open));
+        }
+    }
+
+    /// Moves the file to the trash and forgets its clips.
+    fn delete_file(&mut self, path: &Path) {
+        if self.state.library.find(path).is_none() {
+            return; // Already gone.
+        }
+        if let Err(error) = self.trash.trash(path) {
+            self.show_error(format!(
+                "Could not move {} to the trash: {error}",
+                path.display()
+            ));
             return;
         }
-        self.unsaved = true;
-        if (self.state.rename.as_ref()).is_some_and(|rename| rename.clip == *clip) {
+        self.unsaved |= self.state.forget_file(path);
+        self.close_windows_on(|open| open.path == path);
+        // Don't wait for the folder watcher.
+        self.state.library.changed(path);
+        self.library_changed();
+    }
+
+    /// Closes the editor and the rename window if they're open on a clip that `gone` matches.
+    fn close_windows_on(&mut self, gone: impl Fn(&ClipId) -> bool) {
+        if (self.state.rename.as_ref()).is_some_and(|rename| gone(&rename.clip)) {
             self.state.rename = None;
         }
-        if self
-            .state
-            .editor
-            .as_ref()
-            .is_some_and(|editor| editor.clip == *clip)
-        {
+        if (self.state.editor.as_ref()).is_some_and(|editor| gone(&editor.clip)) {
             self.close_editor();
         }
     }

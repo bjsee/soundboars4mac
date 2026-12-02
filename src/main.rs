@@ -9,6 +9,7 @@ use soundboars::app::{
 use soundboars::audio::AudioEngine;
 use soundboars::config::ConfigStore;
 use soundboars::import::ytdlp::YtDlp;
+use soundboars::library::trash::SystemTrash;
 use soundboars::library::watch::NotifyWatcher;
 use soundboars::midi::MidirInput;
 use soundboars::record::pipewire::PipeWireRecorder;
@@ -32,6 +33,7 @@ fn main() -> anyhow::Result<()> {
         midi: Box::new(MidirInput::default()),
         downloader: Box::new(YtDlp::new()),
         recorder: Box::new(PipeWireRecorder::new()),
+        trash: Box::new(SystemTrash),
     };
     let icon = eframe::icon_data::from_png_bytes(ICON_PNG).context("invalid window icon")?;
     let options = eframe::NativeOptions {
