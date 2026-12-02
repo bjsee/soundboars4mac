@@ -2,14 +2,21 @@
 
 mod board;
 mod bottom_bar;
+mod category_dialog;
+mod category_pane;
+mod clip_menu;
+mod clip_widget;
 mod dialog;
 mod hotkey_section;
 mod midi_section;
 mod rename;
+mod sections;
 mod settings;
 mod sound_editor;
+mod sound_list;
 pub mod style;
 mod tile_color;
+mod tiles;
 mod top_bar;
 mod url_import;
 
@@ -18,6 +25,7 @@ use eframe::egui;
 pub use dialog::Dialog;
 
 use super::{Action, AppState};
+use crate::config::BoardLayout;
 
 /// The app's windows: the main one and the dialogs, each an OS window of its own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -27,6 +35,7 @@ pub enum View {
     SoundEditor,
     UrlImport,
     Rename,
+    Category,
 }
 
 /// Draws the window `view` (a closed dialog draws nothing).
@@ -38,6 +47,7 @@ pub fn draw(ui: &mut egui::Ui, state: &AppState, view: View) -> Vec<Action> {
         View::SoundEditor => sound_editor::body(ui, state, &mut actions),
         View::UrlImport => url_import::body(ui, state, &mut actions),
         View::Rename => rename::body(ui, state, &mut actions),
+        View::Category => category_dialog::body(ui, state, &mut actions),
     }
     actions
 }
@@ -49,6 +59,7 @@ pub fn dialogs(state: &AppState) -> Vec<Dialog> {
         sound_editor::dialog(state),
         url_import::dialog(state),
         rename::dialog(state),
+        category_dialog::dialog(state),
     ]
     .into_iter()
     .flatten()
@@ -59,6 +70,14 @@ fn main_window(ui: &mut egui::Ui, state: &AppState, actions: &mut Vec<Action>) {
     top_bar::show(ui, state, actions);
     error_bar(ui, state, actions);
     bottom_bar::show(ui, state, actions);
+    let two_panes = state.config.settings.board_layout == BoardLayout::TwoPanes;
+    if two_panes && !state.is_searching() && state.tab < state.config.tabs.len() {
+        egui::Panel::left("categories")
+            .resizable(false)
+            .exact_size(category_pane::WIDTH)
+            .frame(style::pane_frame(ui.style()))
+            .show(ui, |ui| category_pane::show(ui, state, actions));
+    }
     egui::CentralPanel::default()
         .frame(style::content_frame(ui.style()))
         .show(ui, |ui| board::show(ui, state, actions));

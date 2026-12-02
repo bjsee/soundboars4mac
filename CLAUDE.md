@@ -18,7 +18,7 @@ a chosen app's recording stream.
 | Local playback | Separate stream `soundboars-local`, autoconnected to the default sink. Each stream mixes independently over shared decoded `Arc<[f32]>` buffers (no cross-clock mixing). |
 | Hotkeys | `trait HotkeyBackend` with two impls: XDG GlobalShortcuts portal (`ashpd`) and X11 (`global-hotkey`, X11-only; won't fire on Wayland-native focus). Backends report capabilities (e.g. Hyprland's portal ignores `preferred_trigger` → UI shows the Hyprland config bind line instead of a record button). |
 | MIDI | `midir`, MIDI-learn mode, `(port name, channel, note/CC)` mapping, hotplug by polling. |
-| Library | Folder-based: every added folder is a tab, watched with `notify`. Per-sound metadata (name, color, hotkey, MIDI, trim, volume) lives in `config.toml`, keyed by path relative to its tab folder. A file can be on the board several times as **clips** (config only, the file is never copied); renaming never renames the file. |
+| Library | Folder-based: every added folder is a tab, watched with `notify`. Per-sound metadata (name, color, category, hotkey, MIDI, trim, volume) lives in `config.toml`, keyed by path relative to its tab folder. A file can be on the board several times as **clips** (config only, the file is never copied); renaming never renames the file. **Categories** are per tab, one per clip (no tags); the board layout (sections / two panes) and display (tiles / list) are global settings. |
 | Trimming | **Non-destructive**: `start_ms`/`end_ms` stored in config, audio files never modified. Waveform = min/max peaks computed in the background. |
 | URL import | Spawn `yt-dlp -x --audio-format mp3 …` into the chosen tab folder (via a hidden staging folder), parse progress, then open "Edit sound" (trim editor). |
 | Decoding | `symphonia` (no Opus decoder in 0.6!), resample with `rubato` to 48 kHz stereo f32. |
@@ -129,10 +129,14 @@ scripts/in-container.sh scripts/test-headless.sh run cargo run --example play   
   must have defaults; unknown fields are ignored). Per-sound data: `tabs[i].sounds["<file>"]`
   (`SoundConfig`, keyed by path relative to the tab folder): `name` (shown instead of the file
   name), `color` (`color::TileColor`: a preset name like `"red"` or `"#ff8800"`; invalid values are
-  dropped with a warning), volume, trim, hotkey, MIDI, and `clips` (`ClipConfig { id ≥ 1,
+  dropped with a warning), `category` (a name from its tab's `categories`; unknown names count as
+  uncategorized), volume, trim, hotkey, MIDI, and `clips` (`ClipConfig { id ≥ 1,
   #[serde(flatten)] config }`: more clips of the same file; nested clips and bad ids are dropped
   on load). `tabs[i].order` is the dragged tile order as `ClipKey`s (`"Airhorn.wav"`,
-  `"Airhorn.wav#2"`), empty = by name. `$SOUNDBOARS_CONFIG` overrides the path.
+  `"Airhorn.wav#2"`), empty = by name. `tabs[i].categories` (`CategoryConfig { name, collapsed }`,
+  blank/repeated names dropped on load) and `tabs[i].uncategorized_collapsed`;
+  `settings.board_layout` (`sections`/`two-panes`) and `settings.board_display`
+  (`tiles`/`list`). `$SOUNDBOARS_CONFIG` overrides the path.
 - `library`: tab = one folder, non-recursive, sorted by name; `watch::FolderWatcher` (impl
   `NotifyWatcher`) reports `FolderEvent::{Listing, Contents}`. `durations::DurationProbe` measures
   every listed sound once on a background thread (`audio::decode::probe_duration`: container frame
@@ -169,30 +173,56 @@ scripts/in-container.sh scripts/test-headless.sh run cargo run --example play   
   text fields a step lighter than egui's near-black (`text_edit_bg_color`, also the waveform
   background) with a faint resting outline (`widgets.inactive.bg_stroke` = the button fill in dark
   mode, so buttons don't change there), brighter labels. Panels use `style::bar_frame` /
-  `style::content_frame` (12 px margins). egui 0.37's per-widget `StyleProvider`s need its
+  `style::content_frame` / `style::pane_frame` (12 px margins). egui 0.37's per-widget `StyleProvider`s need its
   `experimental` feature, so styling stays on `Style`/`Visuals`.
-- Board (`ui/board.rs`): hand-painted 180×90 tiles in equal columns (no `egui::Grid`/`Button`):
-  the name centered at the largest of 20/17/14/12 px that fits (≤ 3 rows, then "…"), a dim footer
-  with `AppState::length_label` left and `trigger_label` right, the progress bar at the bottom.
-  The accessible label stays `"<name>\n<subtitle>"`. Colors: `app/colors.rs` + `ui/tile_color.rs`
+- Board (`ui/board.rs`): picks what to show. **Sections** layout: `AppState::sections()`, one
+  collapsible section per category (empty ones too, as drop targets), then "Uncategorized" if it
+  has clips; a tab without categories is one section without a header (looks like before), and
+  "➕ Category" follows. **Two panes**: `ui/category_pane.rs` is a fixed 200 px `Panel::left`
+  ("All", the categories, "Uncategorized", with counts; `AppState::pane()`, kept per tab folder in
+  `AppState::panes`, not saved), the board shows `pane_clips()`. **Searching** (both layouts, no
+  pane): `search_sections()`, the results of all tabs in non-collapsible sections titled
+  `Tab · Category` (just `Tab` without categories). Logic in `app/categories.rs` (pure,
+  unit-tested: `Group`, `Pane`, `Section`, add/rename/move/delete/collapse, `name_problem`).
+- Clips are drawn by `ui/clip_widget.rs::show` (click plays, `ui/clip_menu.rs`, hover text, drag
+  and drop, `Look`) with a `Shape` (size, axis, paint fn): `ui/tiles.rs` paints hand-made 180×90
+  tiles in equal columns (no `egui::Grid`/`Button`): the name centered at the largest of
+  20/17/14/12 px that fits (≤ 3 rows, then "…"), a dim footer with `AppState::length_label` left
+  and `trigger_label` right; `ui/sound_list.rs` paints full-width 30 px rows filled with the tile
+  color (name left, length and triggers in columns on the right). Both: the progress bar at the
+  bottom, accessible label `"<name>\n<subtitle>"`. Colors: `app/colors.rs` + `ui/tile_color.rs`
   (theme-tuned preset fills, black/white text by contrast, swatch pickers). Order: `app/order.rs`
-  (`arrange`, move, insert after; entries of missing files are kept); tiles are dragged onto
-  each other (before/after by pointer half), not while searching; "Sort by name" clears the order.
-  Tile context menu (`ui::board::context_menu`): Edit…, Rename…, Duplicate, Delete clip, color
-  swatches + custom color, Sort by name.
+  (`arrange`, move, insert after; entries of missing files are kept); clips are dragged onto each
+  other (before/after by pointer half along the axis), not while searching; one category's order is
+  the tab's order filtered. In the sections layout a clip dropped onto a clip of another category
+  also joins it (`SetCategory` before `MoveClip`); dropping onto a section header or pane entry
+  (`ui/sections.rs::drop_target`) only sets the category. "Sort by name" clears the order.
+  Clip menu (`ui::clip_menu`): Edit…, Rename…, Duplicate, Delete clip, Category ▸ (the tab's
+  categories, Uncategorized, ➕ New category… which takes the clip along), color swatches + custom
+  color, Sort by name. Category menu (`ui::sections::category_menu`, on a header's right-click and
+  "…" button, and a pane entry's right-click): Rename…, Move up/down, Delete category (its sounds
+  become uncategorized). Duplicates keep the category.
+- Top bar: target picker, "Add from URL", Settings; tabs with the view switches ("Sections | Two
+  panes", "Tiles | List", `Setting::BoardLayout`/`BoardDisplay`) on the right; the search alone in
+  a full-width row of larger text below.
 - Dialogs are OS windows: `ui::dialog::Dialog { view, title, size, resizable }.show(ctx, |ui| …)`
   opens a deferred viewport (app ID + icon set) drawn in its own pass via `App::frame(ui, view)`,
   so it keeps working while the main window is hidden (Wayland draws no hidden windows). Each
   dialog module has `dialog(&AppState) -> Option<Dialog>` and `body(ui, state, actions)`; the
   window's close button arrives as `dialog::close_requested(ui)` — treat it as Cancel. When a
   dialog's state goes away, `close_if_gone` closes its window from its own pass (needs the eframe
-  patch). Non-resizable dialogs (Settings, Rename sound, Add sound from URL) get min = max size,
-  which makes Hyprland/sway float them, and scroll content that doesn't fit; "Edit sound" stays
-  resizable. Kittest embeds viewports as `egui::Window`s (a dialog's title is its label there).
+  patch). Non-resizable dialogs (Settings, Rename sound, New/Rename category, Add sound from URL)
+  get min = max size, which makes Hyprland/sway float them, and scroll content that doesn't fit;
+  "Edit sound" stays resizable. Kittest embeds viewports as `egui::Window`s (a dialog's title is its label there).
   Adjust `size` when adding content. Opening a *new* dialog still needs a main-window pass.
 - "Rename sound" (`app/rename.rs` state, `app/ui/rename.rs`): opened by `Action::RenameSound(clip)`
   (tile menu); name field focused, Enter saves, Esc/close cancels. A blank name or the clip's
   default name is saved as no name (`clips::saved_name`, shared with the editor).
+- "New category" / "Rename category" (`app/category_dialog.rs` state, `app/ui/category_dialog.rs`):
+  opened by `Action::NewCategory(Option<ClipId>)` (the tab of that clip, else the selected one) and
+  `Action::RenameCategory(name)`; Save is disabled while `name_problem` says why (blank, taken,
+  "Uncategorized"); Enter saves, Esc/close cancels. Removing a tab closes it (it names its tab by
+  index).
 - "Edit sound" (`app/sound_editor.rs` state/logic, `app/ui/sound_editor.rs` drawing): opened by
   `Action::EditSound(clip)` (tile context menu; rescans the folder if the file isn't listed yet),
   edits a copy (`AppState::editor`) via `Action::Editor(EditorAction)`, Save writes it into the
@@ -306,7 +336,7 @@ scripts/in-container.sh scripts/test-headless.sh run cargo run --example play   
 winit 0.30 never sets an `xdg_toplevel` parent on Wayland, so tiling compositors don't know our
 dialogs are dialogs. Hyprland (`suggestsFloat = parent || min size == max size`, checked in
 0.57.2's source) and sway float fixed-size windows, so the non-resizable dialogs (Settings, Rename
-sound, Add sound from URL) float on their own (verified on a headless sway). "Edit sound" is
+sound, New/Rename category, Add sound from URL) float on their own (verified on a headless sway). "Edit sound" is
 resizable and needs a rule by app ID (`me.maxjoehnk.soundboars`) and initial title. Hyprland ≥ 0.55
 (Lua config, [wiki](https://wiki.hypr.land/0.57.0/configuring/core/rules/window-rules/); RE2
 regex):

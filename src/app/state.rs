@@ -9,6 +9,8 @@ use crate::config::{Config, SoundConfig};
 use crate::hotkeys::{BackendKind, Capabilities};
 use crate::library::Library;
 
+use super::categories::Pane;
+use super::category_dialog::CategoryDialog;
 use super::clips::{ClipId, default_name, file_stem};
 use super::midi::MidiState;
 use super::rename::Rename;
@@ -37,6 +39,10 @@ pub struct AppState {
     pub editor: Option<SoundEditor>,
     /// The "Rename sound" window, while open.
     pub rename: Option<Rename>,
+    /// The "New category"/"Rename category" window, while open.
+    pub category_dialog: Option<CategoryDialog>,
+    /// What the two-pane layout shows, per tab folder (see [`Self::pane`]).
+    pub panes: HashMap<PathBuf, Pane>,
     /// What the running hotkey backend can do.
     pub hotkey_capabilities: Capabilities,
     /// The hotkey backend used while the settings don't choose one.
@@ -66,6 +72,8 @@ impl AppState {
             settings_open: false,
             editor: None,
             rename: None,
+            category_dialog: None,
+            panes: HashMap::new(),
             hotkey_capabilities: Capabilities::default(),
             default_hotkey_backend: BackendKind::default_for_session(),
             recording_stop_all: false,
@@ -89,7 +97,7 @@ impl AppState {
     }
 
     /// Clips of all tabs whose shown name or file name contains the search, ignoring case.
-    fn search_results(&self) -> Vec<ClipId> {
+    pub(super) fn search_results(&self) -> Vec<ClipId> {
         let query = self.search.trim().to_lowercase();
         (self.library.sounds())
             .flat_map(|sound| self.clips_of(&sound.path))

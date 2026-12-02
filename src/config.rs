@@ -54,6 +54,10 @@ pub struct Settings {
         deserialize_with = "import::cookies::deserialize_lenient"
     )]
     pub cookies_from_browser: Option<BrowserCookies>,
+    /// How the board groups a tab's sounds by category.
+    pub board_layout: BoardLayout,
+    /// Whether the board shows sounds as tiles or as a list.
+    pub board_display: BoardDisplay,
 }
 
 impl Default for Settings {
@@ -69,8 +73,30 @@ impl Default for Settings {
             midi_input: MidiDevice::default(),
             midi_stop_all: None,
             cookies_from_browser: None,
+            board_layout: BoardLayout::default(),
+            board_display: BoardDisplay::default(),
         }
     }
+}
+
+/// How the board groups a tab's sounds by category.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BoardLayout {
+    /// One collapsible section per category, below each other.
+    #[default]
+    Sections,
+    /// The categories in a pane on the left, the selected one's sounds on the right.
+    TwoPanes,
+}
+
+/// How the board shows sounds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BoardDisplay {
+    #[default]
+    Tiles,
+    List,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -129,6 +155,60 @@ pub struct TabConfig {
     /// follow in that order. Entries of files that are gone are kept (they may come back).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub order: Vec<ClipKey>,
+    /// The tab's categories in display order; sounds name theirs in [`SoundConfig::category`].
+    #[serde(
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "deserialize_categories"
+    )]
+    pub categories: Vec<CategoryConfig>,
+    /// The section of the sounds without a category is collapsed.
+    #[serde(skip_serializing_if = "is_false")]
+    pub uncategorized_collapsed: bool,
+}
+
+/// A category of a tab's sounds: a collapsible section on the board.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CategoryConfig {
+    /// Not blank and unique in its tab.
+    pub name: String,
+    #[serde(skip_serializing_if = "is_false")]
+    pub collapsed: bool,
+}
+
+impl CategoryConfig {
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            collapsed: false,
+        }
+    }
+}
+
+/// A tab's categories without blank names and repeated names (with a warning, instead of
+/// rejecting the file).
+fn deserialize_categories<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<CategoryConfig>, D::Error> {
+    let mut names = std::collections::HashSet::new();
+    let categories = Vec::<CategoryConfig>::deserialize(deserializer)?;
+    Ok(categories
+        .into_iter()
+        .filter(|category| {
+            let valid = !category.name.trim().is_empty() && names.insert(category.name.clone());
+            if !valid {
+                tracing::warn!(
+                    "ignoring a category in the config: its name {:?} is blank or repeated",
+                    category.name
+                );
+            }
+            valid
+        })
+        .collect())
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 impl TabConfig {
@@ -139,6 +219,8 @@ impl TabConfig {
             path,
             sounds: BTreeMap::new(),
             order: Vec::new(),
+            categories: Vec::new(),
+            uncategorized_collapsed: false,
         }
     }
 
@@ -239,6 +321,10 @@ pub struct SoundConfig {
         deserialize_with = "color::deserialize_lenient"
     )]
     pub color: Option<TileColor>,
+    /// The category of the tab the clip is shown in ([`TabConfig::categories`]); `None`, or a
+    /// name the tab has no category of, is "Uncategorized".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
     /// More clips of the same file, e.g. other parts of it, each a tile of its own. The fields
     /// above are the file's own clip (id 0).
     #[serde(
@@ -259,6 +345,7 @@ impl Default for SoundConfig {
             shortcut_id: None,
             midi: None,
             color: None,
+            category: None,
             clips: Vec::new(),
         }
     }
@@ -507,6 +594,7 @@ mod tests {
                     control: MidiControl::Note(36),
                 }),
                 color: "red".parse().ok(),
+                category: Some("Reactions".to_owned()),
                 clips: vec![ClipConfig {
                     id: 2,
                     config: SoundConfig {
@@ -522,6 +610,7 @@ mod tests {
                             control: MidiControl::Note(37),
                         }),
                         color: Some(TileColor::Custom([255, 136, 0])),
+                        category: None,
                         clips: Vec::new(),
                     },
                 }],
@@ -532,6 +621,14 @@ mod tests {
             ClipKey::new("gone#1.wav", 0),
             ClipKey::new("airhorn.mp3", 0),
         ];
+        tab.categories = vec![
+            CategoryConfig::new("Reactions"),
+            CategoryConfig {
+                name: "Music".to_owned(),
+                collapsed: true,
+            },
+        ];
+        tab.uncategorized_collapsed = true;
         Config {
             injection: Injection::App,
             settings: Settings {
@@ -552,6 +649,8 @@ mod tests {
                     Browser::Firefox,
                     Some("~/.librewolf/abc.default".to_owned()),
                 )),
+                board_layout: BoardLayout::TwoPanes,
+                board_display: BoardDisplay::List,
             },
             target: Some(SavedTarget {
                 process_binary: Some("Discord".to_owned()),
@@ -613,6 +712,37 @@ mod tests {
         let order =
             "order = [\n    \"airhorn.mp3#2\",\n    \"gone#1.wav\",\n    \"airhorn.mp3\",\n]";
         assert!(text.contains(order), "{text}");
+        assert!(text.contains("board_layout = \"two-panes\""), "{text}");
+        assert!(text.contains("board_display = \"list\""), "{text}");
+        assert!(text.contains("category = \"Reactions\""), "{text}");
+        assert!(
+            text.contains(
+                "[[tabs.categories]]\nname = \"Reactions\"\n\n\
+                 [[tabs.categories]]\nname = \"Music\"\ncollapsed = true\n"
+            ),
+            "{text}"
+        );
+        assert!(text.contains("uncategorized_collapsed = true"), "{text}");
+    }
+
+    #[test]
+    fn blank_and_repeated_categories_are_ignored() {
+        let text = r#"
+            [[tabs]]
+            path = "/sounds"
+            categories = [{ name = "A" }, { name = " " }, { name = "A", collapsed = true }, { name = "B" }]
+        "#;
+        let config: Config = toml::from_str(text).expect("valid");
+        let names: Vec<&str> = (config.tabs[0].categories.iter())
+            .map(|category| category.name.as_str())
+            .collect();
+        assert_eq!(names, ["A", "B"]);
+        assert!(
+            !config.tabs[0].categories[0].collapsed,
+            "the first one counts"
+        );
+        assert_eq!(config.settings.board_layout, BoardLayout::Sections);
+        assert_eq!(config.settings.board_display, BoardDisplay::Tiles);
     }
 
     #[test]

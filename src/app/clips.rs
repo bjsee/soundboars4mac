@@ -72,9 +72,9 @@ impl AppState {
         ids.map(|clip| ClipId::new(path, clip)).collect()
     }
 
-    /// Adds a clip of the same file as `source` with its name (numbered), volume, trim and color,
-    /// but without its triggers: two tiles never share one. It's shown right after `source`.
-    /// Returns the new clip.
+    /// Adds a clip of the same file as `source` with its name (numbered), volume, trim, color and
+    /// category, but without its triggers: two tiles never share one. It's shown right after
+    /// `source`. Returns the new clip.
     pub fn duplicate_clip(&mut self, source: &ClipId) -> Option<ClipId> {
         let copied = self.sound_config(source)?;
         let taken: Vec<String> = (self.clips_of(&source.path).iter())
@@ -91,6 +91,7 @@ impl AppState {
                 start_ms: copied.start_ms,
                 end_ms: copied.end_ms,
                 color: copied.color,
+                category: copied.category,
                 ..SoundConfig::default()
             },
         });

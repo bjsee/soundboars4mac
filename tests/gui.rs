@@ -19,7 +19,8 @@ use soundboars::audio::{
 };
 use soundboars::color::{Preset, TileColor};
 use soundboars::config::{
-    ClipConfig, ClipKey, Config, ConfigStore, Injection, SavedTarget, SoundConfig, TabConfig, Theme,
+    BoardDisplay, BoardLayout, CategoryConfig, ClipConfig, ClipKey, Config, ConfigStore, Injection,
+    SavedTarget, SoundConfig, TabConfig, Theme,
 };
 use soundboars::hotkeys::{
     BackendKind, BindHint, Binding, Capabilities, EventSink, Hotkey, HotkeyBackend, HotkeyEvent,
@@ -2446,9 +2447,14 @@ fn the_editor_color_section_is_saved_with_the_sound() {
 
 /// Drags the tile `from` onto the left (or right, `after`) half of the tile `to` and drops it.
 fn drag_tile(harness: &mut Harness<'_, AppWindows>, from: &str, to: &str, after: bool) {
-    let start = harness.get_by_label_contains(&tile(from)).rect().center();
     let target = harness.get_by_label_contains(&tile(to)).rect().center();
     let end = target + Vec2::new(if after { 40.0 } else { -40.0 }, 0.0);
+    drag_to(harness, from, end);
+}
+
+/// Drags the tile (or list row) `from` to `end` and drops it there.
+fn drag_to(harness: &mut Harness<'_, AppWindows>, from: &str, end: Pos2) {
+    let start = harness.get_by_label_contains(&tile(from)).rect().center();
     harness.hover_at(start);
     harness.run();
     harness.drag_at(start);
@@ -2532,4 +2538,226 @@ fn tiles_cannot_be_dragged_while_searching() {
 
     assert!(left_of(&harness, "Airhorn") < left_of(&harness, "Bruh"));
     assert!(setup.config().tabs[0].order.is_empty());
+}
+
+// Categories, the two-pane layout and the list.
+
+/// Memes has the categories "Reactions" (with Airhorn) and "Music" (empty); Bruh has none.
+fn setup_with_categories() -> Setup {
+    Setup::new().with_config(|config| {
+        let memes = &mut config.tabs[0];
+        memes.categories = vec![
+            CategoryConfig::new("Reactions"),
+            CategoryConfig::new("Music"),
+        ];
+        let airhorn = memes.sounds.get_mut("Airhorn.wav").expect("in the fixture");
+        airhorn.category = Some("Reactions".to_owned());
+    })
+}
+
+fn category_of(setup: &Setup, file: &str) -> Option<String> {
+    let config = setup.config();
+    config.tabs[0].sounds.get(file)?.category.clone()
+}
+
+fn bottom_of(harness: &Harness<'_, AppWindows>, label: &str) -> f32 {
+    harness.get_by_label(label).rect().bottom()
+}
+
+#[test]
+fn categories_are_collapsible_sections_in_their_order() {
+    let setup = setup_with_categories();
+    let mut harness = setup.start();
+
+    let airhorn = harness.get_by_label(&tile("Airhorn")).rect().top();
+    let bruh = harness.get_by_label(&tile("Bruh")).rect().top();
+    assert!(bottom_of(&harness, "Reactions") <= airhorn);
+    assert!(airhorn < bottom_of(&harness, "Music"));
+    assert!(bottom_of(&harness, "Music") < bottom_of(&harness, "Uncategorized"));
+    assert!(bottom_of(&harness, "Uncategorized") <= bruh);
+
+    harness.get_by_label("Reactions").click();
+    harness.run();
+    assert!(harness.query_by_label(&tile("Airhorn")).is_none());
+    assert!(setup.config().tabs[0].categories[0].collapsed);
+
+    harness.get_by_label("Reactions").click();
+    harness.run();
+    assert!(harness.query_by_label(&tile("Airhorn")).is_some());
+    assert!(!setup.config().tabs[0].categories[0].collapsed);
+}
+
+#[test]
+fn tiles_dropped_onto_a_header_or_a_tile_of_another_category_join_it() {
+    let setup = setup_with_categories();
+    let mut harness = setup.start();
+
+    let music = harness.get_by_label("Music").rect().center();
+    drag_to(&mut harness, "Bruh", music);
+    assert_eq!(category_of(&setup, "Bruh.wav").as_deref(), Some("Music"));
+    assert!(
+        harness.query_by_label("Uncategorized").is_none(),
+        "empty now"
+    );
+
+    drag_tile(&mut harness, "Bruh", "Airhorn", false);
+    assert_eq!(
+        category_of(&setup, "Bruh.wav").as_deref(),
+        Some("Reactions")
+    );
+    assert!(left_of(&harness, "Bruh") < left_of(&harness, "Airhorn"));
+}
+
+#[test]
+fn a_new_category_from_the_tile_menu_takes_the_sound_along() {
+    let setup = Setup::new();
+    let mut harness = setup.start();
+    assert!(
+        harness.query_by_label("Uncategorized").is_none(),
+        "no headers"
+    );
+
+    tile_menu(&mut harness, "Bruh", "Category");
+    harness.get_by_label("➕ New category…").click();
+    harness.run();
+    assert!(harness.query_by_label("New category").is_some());
+    harness.get_by_label("Name:").type_text("Uncategorized");
+    harness.run();
+    assert!(
+        harness.get_by_label("Save").accesskit_node().is_disabled(),
+        "reserved"
+    );
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::A);
+    harness.get_by_label("Name:").type_text("Reactions");
+    harness.run();
+    harness.key_press(Key::Enter);
+    harness.run();
+
+    assert!(harness.query_by_label("New category").is_none());
+    assert_eq!(
+        setup.config().tabs[0].categories,
+        [CategoryConfig::new("Reactions")]
+    );
+    assert_eq!(
+        category_of(&setup, "Bruh.wav").as_deref(),
+        Some("Reactions")
+    );
+    assert!(bottom_of(&harness, "Reactions") <= harness.get_by_label(&tile("Bruh")).rect().top());
+    assert!(harness.query_by_label("Uncategorized").is_some(), "Airhorn");
+}
+
+#[test]
+fn the_category_menu_renames_moves_and_deletes() {
+    let setup = setup_with_categories();
+    let mut harness = setup.start();
+
+    harness.get_by_label("Reactions").click_secondary();
+    harness.run();
+    harness.get_by_label("Rename…").click();
+    harness.run();
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::A);
+    harness.get_by_label("Name:").type_text("Funny");
+    harness.run();
+    harness.get_by_label("Save").click();
+    harness.run();
+    assert_eq!(category_of(&setup, "Airhorn.wav").as_deref(), Some("Funny"));
+
+    harness.get_by_label("Music").click_secondary();
+    harness.run();
+    harness.get_by_label("Move up").click();
+    harness.run();
+    let names: Vec<String> = (setup.config().tabs[0].categories.iter())
+        .map(|category| category.name.clone())
+        .collect();
+    assert_eq!(names, ["Music", "Funny"]);
+
+    harness.get_by_label("Funny").click_secondary();
+    harness.run();
+    harness.get_by_label("Delete category").click();
+    harness.run();
+    assert_eq!(category_of(&setup, "Airhorn.wav"), None);
+    assert_eq!(
+        setup.config().tabs[0].categories,
+        [CategoryConfig::new("Music")]
+    );
+}
+
+#[test]
+fn two_panes_show_the_selected_category_and_take_dropped_sounds() {
+    let setup = setup_with_categories();
+    let mut harness = setup.start();
+
+    harness.get_by_label("Two panes").click();
+    harness.run();
+    assert_eq!(setup.config().settings.board_layout, BoardLayout::TwoPanes);
+    assert!(harness.query_by_label(&tile("Bruh")).is_some(), "All");
+
+    harness.get_by_label("Reactions").click();
+    harness.run();
+    assert!(harness.query_by_label(&tile("Airhorn")).is_some());
+    assert!(harness.query_by_label(&tile("Bruh")).is_none());
+
+    harness.get_by_label("All").click();
+    harness.run();
+    let music = harness.get_by_label("Music").rect().center();
+    drag_to(&mut harness, "Bruh", music);
+    assert_eq!(category_of(&setup, "Bruh.wav").as_deref(), Some("Music"));
+
+    harness.get_by_label("Music").click();
+    harness.run();
+    assert!(harness.query_by_label(&tile("Bruh")).is_some());
+    assert!(harness.query_by_label(&tile("Airhorn")).is_none());
+}
+
+#[test]
+fn the_list_shows_full_width_rows_that_play() {
+    let setup = Setup::new();
+    let mut harness = setup.start();
+
+    harness.get_by_label("List").click();
+    harness.run();
+    assert_eq!(setup.config().settings.board_display, BoardDisplay::List);
+
+    let airhorn = harness.get_by_label(&tile("Airhorn")).rect();
+    let bruh = harness.get_by_label(&tile("Bruh")).rect();
+    assert_eq!(airhorn.height(), 30.0);
+    assert!(airhorn.width() > 600.0, "{airhorn:?}");
+    assert_eq!(airhorn.left(), bruh.left());
+    assert!(airhorn.bottom() <= bruh.top());
+    assert_eq!(click_tile(&setup, &mut harness, "Bruh").len(), 1);
+
+    let below = Pos2::new(bruh.center().x, bruh.bottom() - 5.0);
+    drag_to(&mut harness, "Airhorn", below);
+    let airhorn = harness.get_by_label(&tile("Airhorn")).rect();
+    assert!(airhorn.top() > harness.get_by_label(&tile("Bruh")).rect().top());
+}
+
+#[test]
+fn search_results_are_grouped_by_tab_and_category() {
+    let setup = setup_with_categories();
+    let mut harness = setup.start();
+    harness.get_by_label("Two panes").click();
+    harness.run();
+
+    let search = harness.get_by_role(Role::TextInput);
+    search.click();
+    search.type_text("r");
+    harness.run();
+
+    assert!(
+        harness.query_by_label("All").is_none(),
+        "no pane while searching"
+    );
+    for header in ["Memes · Reactions", "Memes · Uncategorized"] {
+        assert!(harness.query_by_label(header).is_some(), "{header}");
+    }
+    assert_eq!(
+        harness.query_all_by_label("SFX").count(),
+        2,
+        "the tab and the header of its results"
+    );
+    assert!(
+        bottom_of(&harness, "Memes · Reactions")
+            <= harness.get_by_label(&tile("Airhorn")).rect().top()
+    );
 }

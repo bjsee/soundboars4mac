@@ -3,6 +3,8 @@
 //! changes state or talks to services itself. Hotkeys and MIDI triggers play without frames, on
 //! the `triggers` thread ([`Dispatcher`]).
 
+mod categories;
+mod category_dialog;
 mod clips;
 mod colors;
 mod hotkeys;
@@ -26,13 +28,17 @@ use eframe::egui;
 use crate::audio::decode::probe_duration;
 use crate::audio::{EngineEvent, Retrigger, Waveform};
 use crate::color::TileColor;
-use crate::config::{ConfigStore, Injection, SavedTarget, Settings, TabConfig, Theme};
+use crate::config::{
+    BoardDisplay, BoardLayout, ConfigStore, Injection, SavedTarget, Settings, TabConfig, Theme,
+};
 use crate::hotkeys::{BackendKind, Hotkey};
 use crate::import::{BrowserCookies, DownloadEvent, Downloader};
 use crate::library::durations::DurationProbe;
 use crate::library::watch::{FolderEvent, FolderWatcher};
 use crate::midi::{HOTPLUG_POLL, MidiEvent, MidiInput, MidiService, MidiTrigger};
 
+pub use categories::{Group, Pane};
+pub use category_dialog::{CategoryDialog, CategoryDialogAction};
 pub use clips::ClipId;
 pub use hotkeys::STOP_ALL_ID;
 pub use midi::{LearnTarget, MidiAction, MidiState};
@@ -97,6 +103,25 @@ pub enum Action {
     },
     /// Sorts the selected tab's tiles by name again, forgetting their dragged order.
     SortByName,
+    /// Puts the clip into a category of its tab, or none.
+    SetCategory(ClipId, Option<String>),
+    /// Opens the "New category" window for the clip's tab (else the selected one); the clip, if
+    /// any, goes into the new category.
+    NewCategory(Option<ClipId>),
+    /// Opens the "Rename category" window for this category of the selected tab.
+    RenameCategory(String),
+    CategoryDialog(CategoryDialogAction),
+    /// Removes this category of the selected tab; its sounds become uncategorized.
+    DeleteCategory(String),
+    /// Moves this category of the selected tab one place up (or down).
+    MoveCategory {
+        name: String,
+        up: bool,
+    },
+    /// Collapses or expands a section of the selected tab.
+    ToggleSection(Group),
+    /// Chooses what the two-pane layout shows for the selected tab.
+    SelectPane(Pane),
     Editor(EditorAction),
     /// Starts (`true`) or cancels recording the "Stop all" hotkey in the settings.
     RecordStopAllHotkey(bool),
@@ -117,6 +142,8 @@ pub enum Setting {
     HotkeyBackend(BackendKind),
     StopAllHotkey(Option<Hotkey>),
     CookiesFromBrowser(Option<BrowserCookies>),
+    BoardLayout(BoardLayout),
+    BoardDisplay(BoardDisplay),
 }
 
 impl Setting {
@@ -130,6 +157,8 @@ impl Setting {
             Self::HotkeyBackend(kind) => settings.hotkey_backend = Some(kind),
             Self::StopAllHotkey(hotkey) => settings.stop_all_hotkey = hotkey,
             Self::CookiesFromBrowser(cookies) => settings.cookies_from_browser = cookies,
+            Self::BoardLayout(layout) => settings.board_layout = layout,
+            Self::BoardDisplay(display) => settings.board_display = display,
         }
     }
 
@@ -143,7 +172,9 @@ impl Setting {
             Self::Theme(_)
             | Self::HotkeyBackend(_)
             | Self::StopAllHotkey(_)
-            | Self::CookiesFromBrowser(_) => {}
+            | Self::CookiesFromBrowser(_)
+            | Self::BoardLayout(_)
+            | Self::BoardDisplay(_) => {}
         }
     }
 }
@@ -324,6 +355,25 @@ impl App {
                 after,
             } => self.unsaved |= self.state.move_clip(&dragged, &target, after),
             Action::SortByName => self.unsaved |= self.state.sort_by_name(),
+            Action::SetCategory(clip, category) => {
+                self.unsaved |= self.state.set_category(&clip, category.as_deref());
+            }
+            Action::NewCategory(assign) => {
+                let tab = self.state.tab_of(assign.as_ref());
+                let dialog = CategoryDialog::create(tab, assign);
+                self.state.category_dialog = Some(dialog);
+            }
+            Action::RenameCategory(name) => {
+                let dialog = CategoryDialog::rename(self.state.tab, name);
+                self.state.category_dialog = Some(dialog);
+            }
+            Action::CategoryDialog(action) => self.category_dialog_action(action),
+            Action::DeleteCategory(name) => self.unsaved |= self.state.delete_category(&name),
+            Action::MoveCategory { name, up } => {
+                self.unsaved |= self.state.move_category(&name, up);
+            }
+            Action::ToggleSection(group) => self.unsaved |= self.state.toggle_section(&group),
+            Action::SelectPane(pane) => self.state.select_pane(pane),
             Action::Editor(action) => self.editor_action(action),
             Action::Midi(action) => self.midi_action(action),
             Action::OpenUrlImport => {
@@ -467,6 +517,34 @@ impl App {
             }
             RenameAction::Close => self.state.rename = None,
             _ => rename.edit(action),
+        }
+    }
+
+    /// Adds or renames the category when the name can be used (the dialog stays open otherwise),
+    /// and puts the clip that came along into a new one.
+    fn category_dialog_action(&mut self, action: CategoryDialogAction) {
+        let Some(dialog) = &mut self.state.category_dialog else {
+            return;
+        };
+        match action {
+            CategoryDialogAction::Save => {
+                let dialog = dialog.clone();
+                let saved = match &dialog.renaming {
+                    Some(old) => self.state.rename_category(dialog.tab, old, &dialog.name),
+                    None => self.state.add_category(dialog.tab, &dialog.name),
+                };
+                let unchanged = dialog.renaming.as_deref() == Some(dialog.name.trim());
+                if !saved && !unchanged {
+                    return;
+                }
+                if let Some(clip) = &dialog.assign {
+                    self.state.set_category(clip, Some(dialog.name.trim()));
+                }
+                self.unsaved |= saved;
+                self.state.category_dialog = None;
+            }
+            CategoryDialogAction::Close => self.state.category_dialog = None,
+            _ => dialog.edit(action),
         }
     }
 
@@ -725,6 +803,8 @@ impl App {
         }
         let removed = self.state.config.tabs.remove(tab);
         self.state.library.remove(tab);
+        // It names its tab by index.
+        self.state.category_dialog = None;
         self.watcher.unwatch(&removed.path);
         self.library_changed();
         self.state.select_tab(self.state.tab);

@@ -1,10 +1,13 @@
-//! Target picker, settings and "Add from URL" buttons, tabs and search.
+//! Target picker, settings and "Add from URL" buttons, tabs, the board's view switches, and the
+//! search in a row of its own.
 
-use eframe::egui;
+use eframe::egui::{self, FontId, Margin};
 
 use crate::app::targets::{NO_APPS_HINT, VIRTUAL_MIC_HINT, VIRTUAL_MIC_LABEL, label};
-use crate::app::{Action, AppState};
-use crate::config::Injection;
+use crate::app::{Action, AppState, Setting};
+use crate::config::{BoardDisplay, BoardLayout, Injection};
+
+const SEARCH_SIZE: f32 = 16.0;
 
 pub fn show(ui: &mut egui::Ui, state: &AppState, actions: &mut Vec<Action>) {
     egui::Panel::top("top")
@@ -26,10 +29,12 @@ pub fn show(ui: &mut egui::Ui, state: &AppState, actions: &mut Vec<Action>) {
             ui.horizontal(|ui| {
                 tabs(ui, state, actions);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    search(ui, state, actions);
+                    view_switches(ui, state, actions);
                 });
             });
             ui.add_space(4.0);
+            search(ui, state, actions);
+            ui.add_space(2.0);
         });
 }
 
@@ -141,12 +146,67 @@ fn tabs(ui: &mut egui::Ui, state: &AppState, actions: &mut Vec<Action>) {
     }
 }
 
+/// "Sections | Two panes" and "Tiles | List", right to left.
+fn view_switches(ui: &mut egui::Ui, state: &AppState, actions: &mut Vec<Action>) {
+    let settings = &state.config.settings;
+    let mut choice = |ui: &mut egui::Ui, selected: bool, text: &str, hint: &str, setting| {
+        if ui
+            .selectable_label(selected, text)
+            .on_hover_text(hint)
+            .clicked()
+            && !selected
+        {
+            actions.push(Action::ChangeSetting(setting));
+        }
+    };
+    let display = settings.board_display;
+    let list = BoardDisplay::List;
+    let tiles = BoardDisplay::Tiles;
+    choice(
+        ui,
+        display == list,
+        "List",
+        "One row per sound",
+        Setting::BoardDisplay(list),
+    );
+    choice(
+        ui,
+        display == tiles,
+        "Tiles",
+        "Sounds as tiles",
+        Setting::BoardDisplay(tiles),
+    );
+    ui.separator();
+    let layout = settings.board_layout;
+    let panes = BoardLayout::TwoPanes;
+    let sections = BoardLayout::Sections;
+    let panes_hint = "Categories on the left, the selected one's sounds on the right";
+    choice(
+        ui,
+        layout == panes,
+        "Two panes",
+        panes_hint,
+        Setting::BoardLayout(panes),
+    );
+    let sections_hint = "Every category as a collapsible section";
+    choice(
+        ui,
+        layout == sections,
+        "Sections",
+        sections_hint,
+        Setting::BoardLayout(sections),
+    );
+}
+
+/// As wide as the window, in larger text: finding a sound is the main way in.
 fn search(ui: &mut egui::Ui, state: &AppState, actions: &mut Vec<Action>) {
     let mut query = state.search.clone();
     let response = ui.add(
         egui::TextEdit::singleline(&mut query)
             .hint_text("🔍 Search all sounds…")
-            .desired_width(220.0),
+            .font(FontId::proportional(SEARCH_SIZE))
+            .margin(Margin::symmetric(10, 6))
+            .desired_width(f32::INFINITY),
     );
     if response.changed() {
         actions.push(Action::Search(query));

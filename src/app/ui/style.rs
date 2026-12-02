@@ -19,6 +19,11 @@ pub fn bar_frame(style: &Style) -> egui::Frame {
     egui::Frame::side_top_panel(style).inner_margin(BAR_MARGIN)
 }
 
+/// The frame of the category pane left of the board.
+pub fn pane_frame(style: &Style) -> egui::Frame {
+    egui::Frame::side_top_panel(style).inner_margin(CONTENT_MARGIN)
+}
+
 /// The frame of the board, or of a dialog's contents.
 pub fn content_frame(style: &Style) -> egui::Frame {
     egui::Frame::central_panel(style).inner_margin(CONTENT_MARGIN)

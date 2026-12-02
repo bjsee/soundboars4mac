@@ -14,6 +14,10 @@ device in the call app and it carries your real microphone plus the sounds.
 - Separate volumes for the call and local playback; local playback can be turned off.
 - Non-destructive trimming with a waveform editor, per-sound volume, preview.
 - Tiles you can rename, color and drag into your own order; the files on disk stay untouched.
+- Categories per tab, shown as collapsible sections or in a pane on the left with the selected
+  category's sounds on the right; sounds as tiles or as a list colored like the tiles. Drag a
+  sound onto a category to move it there. The search (across all tabs) groups its results by tab
+  and category.
 - Duplicate a sound to use different parts of one file as separate clips, each with its own
   name, trim, volume, color, hotkey and MIDI binding.
 - Global hotkeys (XDG GlobalShortcuts portal or X11) and MIDI controllers (learn mode, hotplug).
@@ -94,8 +98,8 @@ hl.bind("CTRL + F12", hl.dsp.global("me.maxjoehnk.soundboars:stop-all"))
 
 Older hyprlang configs: `bind = CTRL, F13, global, me.maxjoehnk.soundboars:play-airhorn`.
 
-Dialogs open as their own windows. Settings, Rename sound and Add sound from URL have a fixed size,
-which Hyprland floats on its own. "Edit sound" can be resized; to float it as well:
+Dialogs open as their own windows. Settings, Rename sound, New/Rename category and Add sound from
+URL have a fixed size, which Hyprland floats on its own. "Edit sound" can be resized; to float it as well:
 
 ```lua
 hl.window_rule({
