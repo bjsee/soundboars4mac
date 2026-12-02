@@ -31,9 +31,11 @@ fn records_an_input_device() {
         description: "Recorder Test Mic".to_owned(),
     };
 
-    let left = record(&source, &path);
+    let (left, right) = record(&source, &path);
 
-    assert_tone("the recorded microphone", &left, 1000.0, 0.5);
+    // The microphone is mono: it must be on both channels.
+    assert_tone("the recorded microphone (left)", &left, 1000.0, 0.5);
+    assert_tone("the recorded microphone (right)", &right, 1000.0, 0.5);
 }
 
 #[test]
@@ -45,9 +47,10 @@ fn records_whats_playing() {
     let dir = tempfile::tempdir().expect("temp dir");
     let path = dir.path().join("Desktop.wav");
 
-    let left = record(&RecordSource::WhatsPlaying, &path);
+    let (left, right) = record(&RecordSource::WhatsPlaying, &path);
 
-    assert_tone("the recorded sink monitor", &left, 600.0, 0.5);
+    assert_tone("the recorded sink monitor (left)", &left, 600.0, 0.5);
+    assert_tone("the recorded sink monitor (right)", &right, 600.0, 0.5);
 }
 
 #[test]
@@ -75,8 +78,8 @@ fn a_cancelled_recording_leaves_nothing_behind() {
     assert_eq!(failed, None);
 }
 
-/// Records `source` into `path` for [`LENGTH`] and returns the file's left channel.
-fn record(source: &RecordSource, path: &Path) -> Vec<f32> {
+/// Records `source` into `path` for [`LENGTH`] and returns the file's left and right channel.
+fn record(source: &RecordSource, path: &Path) -> (Vec<f32>, Vec<f32>) {
     let mut recorder = PipeWireRecorder::new();
     recorder.start(source, path);
     wait_for_length(&mut recorder, LENGTH);
@@ -95,12 +98,13 @@ fn record(source: &RecordSource, path: &Path) -> Vec<f32> {
         .samples::<i16>()
         .collect::<Result<_, _>>()
         .expect("16-bit samples");
-    samples
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|[left, _]| f32::from(*left) / f32::from(i16::MAX))
-        .collect()
+    let channel = |index: usize| {
+        let frames = samples.as_chunks::<2>().0.iter();
+        frames
+            .map(|frame| f32::from(frame[index]) / f32::from(i16::MAX))
+            .collect()
+    };
+    (channel(0), channel(1))
 }
 
 /// Polls until the recording is at least `length` long; fails on an error.
