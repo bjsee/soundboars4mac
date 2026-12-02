@@ -206,7 +206,7 @@ scripts/in-container.sh scripts/test-headless.sh run cargo run --example play   
   scroll area that gets the room left), the view switches ("Sections | Two panes", "Tiles |
   List", `Setting::BoardLayout`/`BoardDisplay`), "Add from URL" and Settings; the search alone in
   a full-width row of larger text below. Bottom bar (`ui/bottom_bar.rs`): the "Inject into:"
-  picker (with the microphone hint, cut off at 130 px), Stop all, what's playing (truncated to the
+  picker (its tooltip names the mixed-in microphone), Stop all, what's playing (truncated to the
   room left), the local and call volumes.
 - Dialogs are OS windows: `ui::dialog::Dialog { view, title, size, resizable }.show(ctx, |ui| …)`
   opens a deferred viewport (app ID + icon set) drawn in its own pass via `App::frame(ui, view)`,

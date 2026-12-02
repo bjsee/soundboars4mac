@@ -8,8 +8,6 @@ use crate::config::Injection;
 
 const PICKER_WIDTH: f32 = 200.0;
 const SLIDER_WIDTH: f32 = 80.0;
-/// The microphone hint is cut off beyond this, so the volumes stay in the window.
-const MICROPHONE_HINT_WIDTH: f32 = 130.0;
 
 pub fn show(ui: &mut egui::Ui, state: &AppState, actions: &mut Vec<Action>) {
     egui::Panel::bottom("bottom")
@@ -115,34 +113,27 @@ fn target_picker(ui: &mut egui::Ui, state: &AppState, actions: &mut Vec<Action>)
                 }
             });
         let hint = if virtual_mic {
-            VIRTUAL_MIC_HINT
+            microphone_hint(state)
         } else {
-            NO_APPS_HINT
+            NO_APPS_HINT.to_owned()
         };
         combo.response.labelled_by(caption.id).on_hover_text(hint);
-        if virtual_mic {
-            microphone_hint(ui, state);
-        } else if ui
-            .button("⟳")
-            .on_hover_text("Link to the remembered app again")
-            .clicked()
+        if !virtual_mic
+            && ui
+                .button("⟳")
+                .on_hover_text("Link to the remembered app again")
+                .clicked()
         {
             actions.push(Action::RefreshTargets);
         }
     });
 }
 
-/// Which real microphone the virtual microphone carries besides the sounds.
-fn microphone_hint(ui: &mut egui::Ui, state: &AppState) {
-    let text = match state.targets.microphone() {
-        Some(microphone) => format!("with {microphone}"),
-        None => "no microphone found".to_owned(),
+/// What the virtual microphone is, and which real microphone it carries besides the sounds.
+fn microphone_hint(state: &AppState) -> String {
+    let microphone = match state.targets.microphone() {
+        Some(microphone) => format!("It mixes in {microphone} while an app records it."),
+        None => "No microphone found to mix in.".to_owned(),
     };
-    let hint = egui::Label::new(egui::RichText::new(text).weak()).truncate();
-    let size = egui::Vec2::new(MICROPHONE_HINT_WIDTH, ui.spacing().interact_size.y);
-    let response = ui.allocate_ui(size, |ui| ui.add(hint)).inner;
-    response.on_hover_text(format!(
-        "{VIRTUAL_MIC_HINT}\nIt carries the sounds and your default microphone while an app \
-         records it."
-    ));
+    format!("{VIRTUAL_MIC_HINT}\n{microphone}")
 }

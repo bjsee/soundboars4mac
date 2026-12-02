@@ -577,16 +577,26 @@ fn the_virtual_mic_is_the_default_target_and_shows_the_mixed_in_microphone() {
 
     assert!(setup.shared.calls().contains(&Call::UseVirtualMic));
     assert_eq!(target_picker_value(&harness), VIRTUAL_MIC_LABEL);
-    assert!(harness.query_by_label("no microphone found").is_some());
+    harness.get_by_label("Inject into:").hover();
+    harness.run_steps(STEPS);
+    assert!(
+        harness
+            .query_by_label_contains("No microphone found")
+            .is_some()
+    );
 
     setup.shared.with(|world| {
         world
             .engine_events
             .push(EngineEvent::Microphone(Some("USB Mic".to_owned())))
     });
-    harness.run();
+    harness.run_steps(STEPS);
 
-    assert!(harness.query_by_label("with USB Mic").is_some());
+    assert!(
+        harness
+            .query_by_label_contains("mixes in USB Mic")
+            .is_some()
+    );
     assert!(harness.query_by_label("⟳").is_none());
 }
 

@@ -42,9 +42,9 @@ full list.
 ## Using it in calls
 
 Start SoundBoars, then select **SoundBoars Microphone** as the microphone/input device in your call
-app. The device exists only while SoundBoars runs. The label next to "Inject into" shows which real
-microphone is mixed in. If sounds get filtered out, turn off the call app's noise suppression
-(e.g. Krisp in Discord).
+app. The device exists only while SoundBoars runs. The tooltip of the "Inject into" picker shows
+which real microphone is mixed in. If sounds get filtered out, turn off the call app's noise
+suppression (e.g. Krisp in Discord).
 
 ## Build and run
 
