@@ -202,9 +202,12 @@ scripts/in-container.sh scripts/test-headless.sh run cargo run --example play   
   color, Sort by name. Category menu (`ui::sections::category_menu`, on a header's right-click and
   "…" button, and a pane entry's right-click): Rename…, Move up/down, Delete category (its sounds
   become uncategorized). Duplicates keep the category.
-- Top bar: target picker, "Add from URL", Settings; tabs with the view switches ("Sections | Two
-  panes", "Tiles | List", `Setting::BoardLayout`/`BoardDisplay`) on the right; the search alone in
-  a full-width row of larger text below.
+- Top bar (`ui/top_bar.rs`): one row with the title, the tabs and "➕ Folder" (in a sideways
+  scroll area that gets the room left), the view switches ("Sections | Two panes", "Tiles |
+  List", `Setting::BoardLayout`/`BoardDisplay`), "Add from URL" and Settings; the search alone in
+  a full-width row of larger text below. Bottom bar (`ui/bottom_bar.rs`): the "Inject into:"
+  picker (with the microphone hint, cut off at 130 px), Stop all, what's playing (truncated to the
+  room left), the local and call volumes.
 - Dialogs are OS windows: `ui::dialog::Dialog { view, title, size, resizable }.show(ctx, |ui| …)`
   opens a deferred viewport (app ID + icon set) drawn in its own pass via `App::frame(ui, view)`,
   so it keeps working while the main window is hidden (Wayland draws no hidden windows). Each
