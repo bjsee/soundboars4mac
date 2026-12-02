@@ -31,7 +31,7 @@ use crate::audio::decode::probe_duration;
 use crate::audio::{EngineEvent, Retrigger, Waveform};
 use crate::color::TileColor;
 use crate::config::{
-    BoardDisplay, BoardLayout, ConfigStore, Injection, SavedTarget, Settings, TabConfig, Theme,
+    BoardDisplay, BoardLayout, ConfigStore, Injection, SavedTarget, Settings, Theme, is_folder_file,
 };
 use crate::hotkeys::{BackendKind, Hotkey};
 use crate::import::{BrowserCookies, DownloadEvent, Downloader};
@@ -231,12 +231,13 @@ impl App {
     /// something new to show.
     pub fn new(services: Services, ctx: &egui::Context) -> Self {
         ui::style::apply(ctx);
-        let (config, config_error) = services.config.load();
+        let mut store = services.config;
+        let (config, config_errors) = store.load();
+        // Sounds' settings that aren't in their folder's file yet (e.g. from an older version).
+        let unsaved = store.has_unsynced(&config);
         let mut state = AppState::new(config);
         state.url_import_unavailable = services.downloader.unavailable();
-        state
-            .errors
-            .extend(config_error.map(|error| error.to_string()));
+        (state.errors).extend(config_errors.iter().map(ToString::to_string));
         let audio = match services.audio {
             Ok(audio) => Some(audio),
             Err(error) => {
@@ -267,12 +268,12 @@ impl App {
             midi: start_midi(services.midi, trigger_tx, wake),
             triggers,
             picked_folders: mpsc::channel(),
-            store: services.config,
+            store,
             downloader: services.downloader,
             recorder: services.recorder,
             trash: services.trash,
             durations: start_duration_probe(),
-            unsaved: false,
+            unsaved,
             applied_theme: None,
             hotkeys,
         };
@@ -442,8 +443,12 @@ impl App {
 
     fn save(&mut self) {
         self.unsaved = false;
-        if let Err(error) = self.store.save(&self.state.config) {
-            self.show_error(error.to_string());
+        for error in self.store.save(&self.state.config) {
+            // A folder that can't be written fails on every save.
+            let message = error.to_string();
+            if !self.state.errors.contains(&message) {
+                self.show_error(message);
+            }
         }
     }
 
@@ -799,6 +804,10 @@ impl App {
     }
 
     fn folder_event(&mut self, event: FolderEvent) {
+        if is_folder_file(event.path()) {
+            self.folder_file_changed(event.path());
+            return;
+        }
         match event {
             FolderEvent::Listing(path) => {
                 self.state.library.changed(&path);
@@ -812,6 +821,26 @@ impl App {
                 self.with_audio(|audio| audio.invalidate(&path));
                 self.library_changed();
             }
+        }
+    }
+
+    /// Takes over a tab's folder file when someone else (e.g. a sync tool) changed it.
+    fn folder_file_changed(&mut self, path: &Path) {
+        let Some(dir) = path.parent() else {
+            return;
+        };
+        let Some(tab) = self.state.tab_index(dir) else {
+            return;
+        };
+        match self.store.reload_folder(dir) {
+            Ok(Some(folder)) => {
+                tracing::info!("{} changed, reloading it", path.display());
+                folder.apply_to(&mut self.state.config.tabs[tab]);
+                self.sync_hotkeys();
+                self.sync_triggers();
+            }
+            Ok(None) => {}
+            Err(error) => self.show_error(error.to_string()),
         }
     }
 
@@ -884,7 +913,11 @@ impl App {
         self.watch(&dir);
         self.state.library.add(dir.clone());
         self.library_changed();
-        self.state.config.tabs.push(TabConfig::for_folder(dir));
+        let (tab, error) = self.store.load_tab(dir);
+        if let Some(error) = error {
+            self.show_error(error.to_string());
+        }
+        self.state.config.tabs.push(tab);
         self.state.select_tab(self.state.config.tabs.len() - 1);
         self.unsaved = true;
     }

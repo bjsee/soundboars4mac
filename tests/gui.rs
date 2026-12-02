@@ -20,8 +20,8 @@ use soundboars::audio::{
 };
 use soundboars::color::{Preset, TileColor};
 use soundboars::config::{
-    BoardDisplay, BoardLayout, CategoryConfig, ClipConfig, ClipKey, Config, ConfigStore, Injection,
-    SavedTarget, SoundConfig, TabConfig, Theme,
+    BoardDisplay, BoardLayout, CategoryConfig, ClipConfig, ClipKey, Config, ConfigStore,
+    FOLDER_FILE, Injection, SavedTarget, SoundConfig, TabConfig, Theme,
 };
 use soundboars::hotkeys::{
     BackendKind, BindHint, Binding, Capabilities, EventSink, Hotkey, HotkeyBackend, HotkeyEvent,
@@ -324,7 +324,17 @@ struct Setup {
     dir: tempfile::TempDir,
     shared: Shared,
     midi: FakeMidi,
-    store: ConfigStore,
+    config_path: PathBuf,
+}
+
+/// Saves `config` as a fresh app would: every folder file is written.
+fn save(config_path: &Path, config: &Config) {
+    let mut store = ConfigStore::new(config_path.to_owned());
+    for tab in &config.tabs {
+        store.load_tab(tab.path.clone());
+    }
+    let errors = store.save(config);
+    assert!(errors.is_empty(), "{errors:?}");
 }
 
 impl Setup {
@@ -351,14 +361,14 @@ impl Setup {
                 ..SoundConfig::default()
             },
         );
-        let store = ConfigStore::new(dir.path().join("config/config.toml"));
+        let config_path = dir.path().join("config/config.toml");
         let mut config = Config {
             tabs: vec![memes_tab, TabConfig::for_folder(sfx)],
             ..Config::default()
         };
         // Not the session's default, which depends on where the tests run.
         config.settings.hotkey_backend = Some(BackendKind::X11);
-        store.save(&config).expect("save config");
+        save(&config_path, &config);
         let midi = FakeMidi::default();
         midi.with(|world| {
             world.ports.push(MidiPort {
@@ -370,14 +380,14 @@ impl Setup {
             dir,
             shared: Shared::default(),
             midi,
-            store,
+            config_path,
         }
     }
 
     fn with_config(self, change: impl FnOnce(&mut Config)) -> Self {
         let mut config = self.config();
         change(&mut config);
-        self.store.save(&config).expect("save config");
+        save(&self.config_path, &config);
         self
     }
 
@@ -386,8 +396,8 @@ impl Setup {
     }
 
     fn config(&self) -> Config {
-        let (config, error) = self.store.load();
-        assert!(error.is_none(), "{error:?}");
+        let (config, errors) = ConfigStore::new(self.config_path.clone()).load();
+        assert!(errors.is_empty(), "{errors:?}");
         config
     }
 
@@ -403,7 +413,7 @@ impl Setup {
             audio,
             watcher: Box::new(FakeWatcher(self.shared.clone())),
             folder_picker: Box::new(FakePicker(self.shared.clone())),
-            config: self.store.clone(),
+            config: ConfigStore::new(self.config_path.clone()),
             hotkeys: Box::new(FakeHotkeys(self.shared.clone())),
             midi: Box::new(self.midi.clone()),
             downloader: Box::new(FakeDownloader(self.shared.clone())),
@@ -817,7 +827,7 @@ fn folders_can_be_added_and_removed_as_tabs() {
         .config()
         .tabs
         .into_iter()
-        .map(|tab| tab.name)
+        .map(|tab| tab.display_name())
         .collect();
     assert_eq!(tabs, ["Memes", "SFX", "Music"]);
 
@@ -836,7 +846,7 @@ fn folders_can_be_added_and_removed_as_tabs() {
         .config()
         .tabs
         .into_iter()
-        .map(|tab| tab.name)
+        .map(|tab| tab.display_name())
         .collect();
     assert_eq!(tabs, ["Memes", "Music"]);
     assert!(setup.folder("SFX").join("Horn.wav").exists());
@@ -860,6 +870,71 @@ fn folder_changes_update_tiles_and_invalidate_sounds() {
 
     assert!(harness.query_by_label(&tile("Vine Boom")).is_some());
     assert_eq!(setup.shared.calls(), [Call::Invalidate(path)]);
+}
+
+/// Writes `change` of the folder's data into its folder file, as another device would.
+fn change_elsewhere(folder: &Path, change: impl FnOnce(&mut TabConfig)) {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let mut store = ConfigStore::new(dir.path().join("config.toml"));
+    let (mut tab, error) = store.load_tab(folder.to_owned());
+    assert!(error.is_none(), "{error:?}");
+    change(&mut tab);
+    let config = Config {
+        tabs: vec![tab],
+        ..Config::default()
+    };
+    let errors = store.save(&config);
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+fn named(name: &str) -> SoundConfig {
+    SoundConfig {
+        name: Some(name.to_owned()),
+        ..SoundConfig::default()
+    }
+}
+
+#[test]
+fn a_folder_file_changed_elsewhere_is_reloaded() {
+    let setup = Setup::new();
+    let mut harness = setup.start();
+    setup.shared.clear_calls();
+    let memes = setup.folder("Memes");
+
+    change_elsewhere(&memes, |tab| {
+        tab.sounds.insert("Bruh.wav".to_owned(), named("Synced"));
+    });
+    let path = memes.join(FOLDER_FILE);
+    setup.shared.with(|world| {
+        world.folder_events.push(FolderEvent::Listing(path.clone()));
+        world.folder_events.push(FolderEvent::Contents(path));
+    });
+    harness.run();
+
+    assert!(harness.query_by_label(&tile("Synced")).is_some());
+    assert!(harness.query_by_label(&tile("Bruh")).is_none());
+    assert_eq!(setup.shared.calls(), [], "not a sound");
+    assert_eq!(saved_airhorn(&setup).volume, 0.5, "the rest stays");
+}
+
+#[test]
+fn an_added_folder_brings_the_sounds_settings_from_its_folder_file() {
+    let setup = Setup::new();
+    let music = setup.folder("Music");
+    fs::create_dir(&music).expect("mkdir");
+    fs::write(music.join("Intro.wav"), b"").expect("write");
+    change_elsewhere(&music, |tab| {
+        tab.sounds.insert("Intro.wav".to_owned(), named("Opening"));
+    });
+    setup
+        .shared
+        .with(|world| world.folder_to_pick = Some(music.clone()));
+    let mut harness = setup.start();
+
+    harness.get_by_label("➕ Folder").click();
+    harness.run();
+
+    assert!(harness.query_by_label(&tile("Opening")).is_some());
 }
 
 #[test]
@@ -2477,7 +2552,7 @@ fn the_tile_menu_colors_a_tile_and_it_is_saved() {
         saved_airhorn(&setup).color,
         Some(TileColor::Preset(Preset::Red))
     );
-    let text = fs::read_to_string(setup.store.path()).expect("read");
+    let text = fs::read_to_string(setup.folder("Memes").join(FOLDER_FILE)).expect("read");
     assert!(text.contains("color = \"red\""), "{text}");
 
     tile_menu(&mut harness, "Airhorn", "None");

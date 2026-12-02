@@ -1,10 +1,12 @@
-//! The config file (`$XDG_CONFIG_HOME/soundboars/config.toml`): settings, the remembered target
-//! app, the tabs and per-sound metadata. Every struct uses `#[serde(default)]`, so files written
-//! by older or newer versions load: missing fields get defaults, unknown fields are ignored.
+//! The config: settings, the remembered target app, the tabs and per-sound metadata. It's saved
+//! in `$XDG_CONFIG_HOME/soundboars/config.toml` and, for each tab, in a file in its folder
+//! ([`files`]). Every struct uses `#[serde(default)]`, so files written by older or newer
+//! versions load: missing fields get defaults, unknown fields are ignored.
+
+pub mod files;
+mod store;
 
 use std::collections::BTreeMap;
-use std::fs;
-use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -16,11 +18,13 @@ use crate::hotkeys::{self, BackendKind, Hotkey};
 use crate::import::{self, BrowserCookies};
 use crate::midi::{MidiBinding, MidiDevice};
 
+pub use files::FOLDER_FILE;
+pub use store::{ConfigError, ConfigStore, is_folder_file};
+
 /// Overrides where the config file lives (e.g. for tests).
 pub const CONFIG_PATH_ENV: &str = "SOUNDBOARS_CONFIG";
 
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
-#[serde(default)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct Config {
     /// How sounds get into the call.
     pub injection: Injection,
@@ -142,27 +146,19 @@ impl SavedTarget {
     }
 }
 
-/// A tab: a folder whose audio files are the tab's sounds.
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
-#[serde(default)]
+/// A tab: a folder whose audio files are the tab's sounds. Its sounds, order and categories are
+/// saved in the folder ([`files::FolderFile`]), the collapsed sections on this device.
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct TabConfig {
-    pub name: String,
     pub path: PathBuf,
     /// Keyed by the sound's path relative to [`Self::path`] (with `/` separators).
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub sounds: BTreeMap<String, SoundConfig>,
     /// The order of the tiles, as dragged; empty sorts them by file name. Clips that aren't listed
     /// follow in that order. Entries of files that are gone are kept (they may come back).
-    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub order: Vec<ClipKey>,
     /// The tab's categories in display order; sounds name theirs in [`SoundConfig::category`].
-    #[serde(
-        skip_serializing_if = "Vec::is_empty",
-        deserialize_with = "deserialize_categories"
-    )]
     pub categories: Vec<CategoryConfig>,
     /// The section of the sounds without a category is collapsed.
-    #[serde(skip_serializing_if = "is_false")]
     pub uncategorized_collapsed: bool,
 }
 
@@ -212,25 +208,17 @@ fn is_false(value: &bool) -> bool {
 }
 
 impl TabConfig {
-    /// A tab for `path`, named after the folder.
+    /// An empty tab for `path`.
     pub fn for_folder(path: PathBuf) -> Self {
         Self {
-            name: folder_name(&path),
             path,
-            sounds: BTreeMap::new(),
-            order: Vec::new(),
-            categories: Vec::new(),
-            uncategorized_collapsed: false,
+            ..Self::default()
         }
     }
 
-    /// The name to show: [`Self::name`], or the folder's name if that's empty.
+    /// The name to show: the folder's.
     pub fn display_name(&self) -> String {
-        if self.name.trim().is_empty() {
-            folder_name(&self.path)
-        } else {
-            self.name.clone()
-        }
+        folder_name(&self.path)
     }
 }
 
@@ -441,115 +429,11 @@ fn is_zero(value: &u64) -> bool {
     *value == 0
 }
 
-#[derive(Debug, thiserror::Error)]
-pub enum ConfigError {
-    #[error("could not read {path}: {source}")]
-    Read { path: PathBuf, source: io::Error },
-    #[error(
-        "{path} is invalid, starting with default settings (the old file was kept as {backup}): {source}"
-    )]
-    Corrupt {
-        path: PathBuf,
-        backup: PathBuf,
-        source: Box<toml::de::Error>,
-    },
-    #[error("could not write {path}: {source}")]
-    Write { path: PathBuf, source: io::Error },
-    #[error("could not serialize the config: {0}")]
-    Serialize(#[from] toml::ser::Error),
-    #[error("no config directory: neither $XDG_CONFIG_HOME nor $HOME is set")]
-    NoConfigDir,
-}
-
-/// Loads and saves the config file.
-#[derive(Debug, Clone)]
-pub struct ConfigStore {
-    path: PathBuf,
-}
-
-impl ConfigStore {
-    pub fn new(path: PathBuf) -> Self {
-        Self { path }
-    }
-
-    /// `$SOUNDBOARS_CONFIG`, or `$XDG_CONFIG_HOME/soundboars/config.toml`.
-    pub fn default_location() -> Result<Self, ConfigError> {
-        if let Some(path) = std::env::var_os(CONFIG_PATH_ENV) {
-            return Ok(Self::new(path.into()));
-        }
-        let dirs = directories::ProjectDirs::from("me", "maxjoehnk", "soundboars")
-            .ok_or(ConfigError::NoConfigDir)?;
-        Ok(Self::new(dirs.config_dir().join("config.toml")))
-    }
-
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-
-    /// The saved config. A missing file gives the defaults. An unreadable or invalid file also
-    /// gives the defaults, plus the error to show; an invalid file is copied to `<path>.bak`
-    /// first, so saving the defaults doesn't lose it.
-    pub fn load(&self) -> (Config, Option<ConfigError>) {
-        match self.try_load() {
-            Ok(config) => (config, None),
-            Err(error) => (Config::default(), Some(error)),
-        }
-    }
-
-    fn try_load(&self) -> Result<Config, ConfigError> {
-        let text = match fs::read_to_string(&self.path) {
-            Ok(text) => text,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Config::default()),
-            Err(source) => {
-                return Err(ConfigError::Read {
-                    path: self.path.clone(),
-                    source,
-                });
-            }
-        };
-        toml::from_str(&text).map_err(|source| self.back_up_corrupt(source))
-    }
-
-    fn back_up_corrupt(&self, source: toml::de::Error) -> ConfigError {
-        let backup = with_suffix(&self.path, ".bak");
-        if let Err(error) = fs::copy(&self.path, &backup) {
-            return ConfigError::Write {
-                path: backup,
-                source: error,
-            };
-        }
-        ConfigError::Corrupt {
-            path: self.path.clone(),
-            backup,
-            source: Box::new(source),
-        }
-    }
-
-    /// Writes the config to a temporary file and renames it over the real one, so a crash never
-    /// leaves a half-written config behind.
-    pub fn save(&self, config: &Config) -> Result<(), ConfigError> {
-        let text = toml::to_string_pretty(config)?;
-        let write_error = |source| ConfigError::Write {
-            path: self.path.clone(),
-            source,
-        };
-        if let Some(dir) = self.path.parent() {
-            fs::create_dir_all(dir).map_err(write_error)?;
-        }
-        let temp = with_suffix(&self.path, ".tmp");
-        fs::write(&temp, text).map_err(write_error)?;
-        fs::rename(&temp, &self.path).map_err(write_error)
-    }
-}
-
-fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
-    let mut name = path.as_os_str().to_owned();
-    name.push(suffix);
-    name.into()
-}
-
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
+    use super::files::ConfigFile;
     use super::*;
     use crate::import::Browser;
     use crate::midi::MidiControl;
@@ -558,6 +442,34 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp dir");
         let store = ConfigStore::new(dir.path().join("sub/config.toml"));
         (dir, store)
+    }
+
+    /// Parses `config.toml`'s text into the config it stands for (without folder files).
+    fn parse(text: &str) -> Config {
+        let file: ConfigFile = toml::from_str(text).expect("valid");
+        Config {
+            injection: file.injection,
+            settings: file.settings,
+            target: file.target,
+            tabs: file
+                .tabs
+                .into_iter()
+                .map(|tab| tab.into_tab(None))
+                .collect(),
+        }
+    }
+
+    /// Saves `config` with a store that has read its folders, so it writes their folder files.
+    fn save(store: &mut ConfigStore, config: &Config) {
+        for tab in &config.tabs {
+            store.load_tab(tab.path.clone());
+        }
+        let errors = store.save(config);
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    fn folder_text(tab: &TabConfig) -> String {
+        fs::read_to_string(tab.path.join(FOLDER_FILE)).expect("a folder file")
     }
 
     #[test]
@@ -577,8 +489,14 @@ mod tests {
         assert_eq!(trimmed(5_000, None), 0);
     }
 
-    fn sample() -> Config {
-        let mut tab = TabConfig::for_folder("/home/me/Sounds/Memes".into());
+    /// A config whose tabs are folders in `dir`.
+    fn sample(dir: &Path) -> Config {
+        let memes = dir.join("Memes");
+        let sfx = dir.join("SFX");
+        for folder in [&memes, &sfx] {
+            fs::create_dir_all(folder).expect("mkdir");
+        }
+        let mut tab = TabConfig::for_folder(memes);
         tab.sounds.insert(
             "airhorn.mp3".to_owned(),
             SoundConfig {
@@ -656,43 +574,47 @@ mod tests {
                 process_binary: Some("Discord".to_owned()),
                 app_name: "WEBRTC VoiceEngine".to_owned(),
             }),
-            tabs: vec![tab, TabConfig::for_folder("/home/me/Sounds/SFX".into())],
+            tabs: vec![tab, TabConfig::for_folder(sfx)],
         }
     }
 
     #[test]
     fn a_missing_file_gives_the_defaults() {
-        let (_dir, store) = store();
-        let (config, error) = store.load();
+        let (_dir, mut store) = store();
+        let (config, errors) = store.load();
         assert_eq!(config, Config::default());
-        assert!(error.is_none());
+        assert!(errors.is_empty());
         assert_eq!(config.settings.call_volume, 1.0);
         assert!(config.settings.local_enabled);
     }
 
     #[test]
     fn saved_configs_load_unchanged() {
-        let (_dir, store) = store();
-        store.save(&sample()).expect("save");
-        let (config, error) = store.load();
-        assert!(error.is_none(), "{error:?}");
-        assert_eq!(config, sample());
+        let (dir, mut store) = store();
+        let sample = sample(dir.path());
+        save(&mut store, &sample);
+        let (config, errors) = ConfigStore::new(store.path().to_owned()).load();
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(config, sample);
         assert!(!store.path().with_extension("toml.tmp").exists());
+        let folder = &sample.tabs[0].path;
+        assert!(!folder.join(".soundboars.toml.tmp").exists());
+        assert!(
+            !sample.tabs[1].path.join(FOLDER_FILE).exists(),
+            "nothing to save"
+        );
     }
 
     #[test]
-    fn the_file_is_readable_toml() {
-        let (_dir, store) = store();
-        store.save(&sample()).expect("save");
+    fn the_files_are_readable_toml() {
+        let (dir, mut store) = store();
+        let sample = sample(dir.path());
+        save(&mut store, &sample);
         let text = fs::read_to_string(store.path()).expect("read");
         assert!(text.contains("retrigger = \"restart\""), "{text}");
         assert!(text.contains("theme = \"light\""), "{text}");
-        assert!(text.contains("[tabs.sounds.\"airhorn.mp3\"]"), "{text}");
         assert!(text.contains("call_volume = 0.8"), "{text}");
         assert!(text.contains("hotkey_backend = \"x11\""), "{text}");
-        assert!(text.contains("hotkey = \"Ctrl+Shift+F13\""), "{text}");
-        assert!(text.contains("shortcut_id = \"play-airhorn\""), "{text}");
-        assert!(text.contains("note = 36"), "{text}");
         assert!(text.contains("injection = \"app\""), "{text}");
         assert!(
             text.contains(
@@ -701,10 +623,22 @@ mod tests {
             ),
             "{text}"
         );
+        assert!(text.contains("board_layout = \"two-panes\""), "{text}");
+        assert!(text.contains("board_display = \"list\""), "{text}");
+        assert!(text.contains("collapsed = [\"Music\"]"), "{text}");
+        assert!(text.contains("uncategorized_collapsed = true"), "{text}");
         assert!(
-            text.contains("[[tabs.sounds.\"airhorn.mp3\".clips]]"),
-            "{text}"
+            !text.contains("airhorn"),
+            "the sounds are in the folder: {text}"
         );
+        assert!(!text.contains("\nname ="), "no tab names: {text}");
+
+        let text = folder_text(&sample.tabs[0]);
+        assert!(text.contains("[sounds.\"airhorn.mp3\"]"), "{text}");
+        assert!(text.contains("hotkey = \"Ctrl+Shift+F13\""), "{text}");
+        assert!(text.contains("shortcut_id = \"play-airhorn\""), "{text}");
+        assert!(text.contains("note = 36"), "{text}");
+        assert!(text.contains("[[sounds.\"airhorn.mp3\".clips]]"), "{text}");
         assert!(text.contains("id = 2"), "{text}");
         assert!(text.contains("name = \"Air horn (end)\""), "{text}");
         assert!(text.contains("color = \"red\""), "{text}");
@@ -712,17 +646,160 @@ mod tests {
         let order =
             "order = [\n    \"airhorn.mp3#2\",\n    \"gone#1.wav\",\n    \"airhorn.mp3\",\n]";
         assert!(text.contains(order), "{text}");
-        assert!(text.contains("board_layout = \"two-panes\""), "{text}");
-        assert!(text.contains("board_display = \"list\""), "{text}");
         assert!(text.contains("category = \"Reactions\""), "{text}");
         assert!(
-            text.contains(
-                "[[tabs.categories]]\nname = \"Reactions\"\n\n\
-                 [[tabs.categories]]\nname = \"Music\"\ncollapsed = true\n"
-            ),
+            text.contains("categories = [\n    \"Reactions\",\n    \"Music\",\n]"),
             "{text}"
         );
-        assert!(text.contains("uncategorized_collapsed = true"), "{text}");
+        assert!(!text.contains("collapsed"), "{text}");
+    }
+
+    #[test]
+    fn a_folder_that_cant_be_written_keeps_its_sounds_in_the_config_file() {
+        let (dir, mut store) = store();
+        let mut config = sample(dir.path());
+        let folder = dir.path().join("Not mounted");
+        config.tabs[0].path = folder.clone();
+
+        let errors = store.save(&config);
+
+        assert!(
+            errors.is_empty(),
+            "a missing folder is no error: {errors:?}"
+        );
+        let text = fs::read_to_string(store.path()).expect("read");
+        assert!(text.contains("[tabs.sounds.\"airhorn.mp3\"]"), "{text}");
+        assert_eq!(ConfigStore::new(store.path().to_owned()).load().0, config);
+
+        fs::create_dir(&folder).expect("mounted");
+        let mut store = ConfigStore::new(store.path().to_owned());
+        let (loaded, _) = store.load();
+        assert!(store.save(&loaded).is_empty());
+        assert!(folder_text(&config.tabs[0]).contains("airhorn"));
+        let text = fs::read_to_string(store.path()).expect("read");
+        assert!(!text.contains("airhorn"), "{text}");
+    }
+
+    #[test]
+    fn older_configs_move_their_sounds_into_the_folders() {
+        let (dir, mut store) = store();
+        let folder = dir.path().join("Memes");
+        fs::create_dir_all(&folder).expect("mkdir");
+        fs::create_dir_all(store.path().parent().expect("parent")).expect("mkdir");
+        let text = format!(
+            "[[tabs]]\nname = \"Memes\"\npath = {folder:?}\norder = [\"a.wav\"]\n\
+             categories = [{{ name = \"A\", collapsed = true }}]\n\
+             [tabs.sounds.\"a.wav\"]\nvolume = 0.5\ncategory = \"A\"\n"
+        );
+        fs::write(store.path(), text).expect("write");
+
+        let (config, errors) = store.load();
+        assert!(errors.is_empty(), "{errors:?}");
+        assert!(store.has_unsynced(&config));
+        assert!(store.save(&config).is_empty());
+
+        assert!(!store.has_unsynced(&config));
+        let text = folder_text(&config.tabs[0]);
+        assert!(text.contains("[sounds.\"a.wav\"]"), "{text}");
+        let text = fs::read_to_string(store.path()).expect("read");
+        assert!(!text.contains("a.wav"), "{text}");
+        assert!(text.contains("collapsed = [\"A\"]"), "{text}");
+        assert_eq!(ConfigStore::new(store.path().to_owned()).load().0, config);
+    }
+
+    #[test]
+    fn a_new_tab_gets_the_folder_files_sounds() {
+        let (dir, mut store) = store();
+        let config = sample(dir.path());
+        save(&mut store, &config);
+
+        let mut other = ConfigStore::new(dir.path().join("other/config.toml"));
+        let (tab, error) = other.load_tab(config.tabs[0].path.clone());
+
+        assert!(error.is_none(), "{error:?}");
+        assert_eq!(tab.sounds, config.tabs[0].sounds);
+        assert!(
+            !tab.categories[1].collapsed,
+            "collapsed only on the first device"
+        );
+    }
+
+    #[test]
+    fn folder_files_are_reloaded_only_when_someone_else_changed_them() {
+        let (dir, mut store) = store();
+        let mut config = sample(dir.path());
+        save(&mut store, &config);
+        let folder = config.tabs[0].path.clone();
+        assert_eq!(store.reload_folder(&folder).expect("readable"), None);
+
+        let mut elsewhere = ConfigStore::new(dir.path().join("other/config.toml"));
+        let (mut changed, _) = elsewhere.load_tab(folder.clone());
+        changed.sounds.clear();
+        let changed_config = Config {
+            tabs: vec![changed],
+            ..Config::default()
+        };
+        save(&mut elsewhere, &changed_config);
+
+        let reloaded = store.reload_folder(&folder).expect("readable");
+        assert_eq!(reloaded.map(|folder| folder.sounds.len()), Some(0));
+        assert_eq!(store.reload_folder(&folder).expect("readable"), None);
+
+        // A save that didn't change this folder doesn't write it.
+        let before = folder_text(&config.tabs[0]);
+        config.tabs[0].sounds.clear();
+        config.settings.call_volume = 0.1;
+        assert!(store.save(&config).is_empty());
+        assert_eq!(folder_text(&config.tabs[0]), before);
+    }
+
+    #[test]
+    fn an_invalid_folder_file_is_backed_up() {
+        let (dir, mut store) = store();
+        let config = sample(dir.path());
+        save(&mut store, &config);
+        let folder = config.tabs[0].path.clone();
+        fs::write(folder.join(FOLDER_FILE), "sounds = [nope").expect("write");
+
+        assert!(matches!(
+            store.reload_folder(&folder),
+            Err(ConfigError::Invalid { .. })
+        ));
+        let (loaded, errors) = ConfigStore::new(store.path().to_owned()).load();
+
+        assert!(
+            matches!(errors[..], [ConfigError::Corrupt { .. }]),
+            "{errors:?}"
+        );
+        assert!(loaded.tabs[0].sounds.is_empty());
+        let backup = folder.join(".soundboars.toml.bak");
+        assert_eq!(
+            fs::read_to_string(backup).expect("backup"),
+            "sounds = [nope"
+        );
+    }
+
+    #[test]
+    fn folder_files_and_their_temporary_files_are_recognized() {
+        assert!(is_folder_file(Path::new("/a/.soundboars.toml")));
+        assert!(is_folder_file(Path::new("/a/.soundboars.toml.tmp")));
+        assert!(!is_folder_file(Path::new("/a/soundboars.toml")));
+        assert!(!is_folder_file(Path::new("/a/b.wav")));
+    }
+
+    #[test]
+    fn the_old_single_file_format_still_reads() {
+        let text = r#"
+            injection = "app"
+            [[tabs]]
+            path = "/sounds"
+            [tabs.sounds."airhorn.mp3"]
+            hotkey = "Ctrl+Shift+F13"
+        "#;
+        let config = parse(text);
+        let sound = &config.tabs[0].sounds["airhorn.mp3"];
+        assert_eq!(sound.hotkey, "Ctrl+Shift+F13".parse().ok());
+        assert_eq!(config.injection, Injection::App);
     }
 
     #[test]
@@ -732,7 +809,7 @@ mod tests {
             path = "/sounds"
             categories = [{ name = "A" }, { name = " " }, { name = "A", collapsed = true }, { name = "B" }]
         "#;
-        let config: Config = toml::from_str(text).expect("valid");
+        let config = parse(text);
         let names: Vec<&str> = (config.tabs[0].categories.iter())
             .map(|category| category.name.as_str())
             .collect();
@@ -758,15 +835,12 @@ mod tests {
 
     #[test]
     fn cookies_from_browser_are_optional_and_lenient() {
-        let (_dir, store) = store();
-        store.save(&Config::default()).expect("save");
+        let (_dir, mut store) = store();
+        assert!(store.save(&Config::default()).is_empty());
         let text = fs::read_to_string(store.path()).expect("read");
         assert!(!text.contains("cookies_from_browser"), "{text}");
 
-        let read = |text: &str| {
-            let config: Config = toml::from_str(text).expect("valid");
-            config.settings.cookies_from_browser
-        };
+        let read = |text: &str| parse(text).settings.cookies_from_browser;
         let chrome = "[settings.cookies_from_browser]\nbrowser = \"chrome\"\nprofile = \"\"";
         assert_eq!(
             read(chrome),
@@ -774,7 +848,7 @@ mod tests {
         );
         let unknown = "[settings]\ntheme = \"light\"\n\
                        [settings.cookies_from_browser]\nbrowser = \"netscape\"";
-        let config: Config = toml::from_str(unknown).expect("an unknown browser is dropped");
+        let config = parse(unknown);
         assert_eq!(config.settings.cookies_from_browser, None);
         assert_eq!(config.settings.theme, Theme::Light);
     }
@@ -788,33 +862,36 @@ mod tests {
             color = "chartreuse-ish"
             volume = 0.5
         "#;
-        let config: Config = toml::from_str(text).expect("valid");
+        let config = parse(text);
         let sound = &config.tabs[0].sounds["a.wav"];
         assert_eq!((sound.color, sound.volume), (None, 0.5));
     }
 
     #[test]
     fn configs_without_clips_load_and_save_unchanged() {
-        let (_dir, store) = store();
-        let mut config = sample();
+        let (dir, mut store) = store();
+        let mut config = sample(dir.path());
         config.tabs[0]
             .sounds
             .get_mut("airhorn.mp3")
             .expect("in the sample")
             .clips
             .clear();
-        store.save(&config).expect("save");
-        let text = fs::read_to_string(store.path()).expect("read");
+        save(&mut store, &config);
+        let text = folder_text(&config.tabs[0]);
         assert!(!text.contains("clips"), "{text}");
-        assert_eq!(store.load().0, config);
-        store.save(&store.load().0).expect("save again");
-        assert_eq!(fs::read_to_string(store.path()).expect("read"), text);
+        let mut again = ConfigStore::new(store.path().to_owned());
+        let (loaded, _) = again.load();
+        assert_eq!(loaded, config);
+        fs::remove_file(config.tabs[0].path.join(FOLDER_FILE)).expect("remove");
+        let mut again = ConfigStore::new(store.path().to_owned());
+        let _ = again.load();
+        assert!(again.save(&loaded).is_empty());
+        assert_eq!(folder_text(&config.tabs[0]), text);
     }
 
     #[test]
     fn invalid_and_nested_clips_are_ignored() {
-        let (_dir, store) = store();
-        fs::create_dir_all(store.path().parent().expect("parent")).expect("mkdir");
         let text = r#"
             [[tabs]]
             path = "/sounds"
@@ -831,11 +908,8 @@ mod tests {
             [[tabs.sounds."a.wav".clips]]
             name = "no id"
         "#;
-        fs::write(store.path(), text).expect("write");
+        let config = parse(text);
 
-        let (config, error) = store.load();
-
-        assert!(error.is_none(), "{error:?}");
         let sound = &config.tabs[0].sounds["a.wav"];
         assert_eq!(
             sound.clips,
@@ -875,7 +949,7 @@ mod tests {
 
     #[test]
     fn injection_defaults_to_the_virtual_mic_and_keeps_the_target() {
-        let (_dir, store) = store();
+        let (_dir, mut store) = store();
         fs::create_dir_all(store.path().parent().expect("parent")).expect("mkdir");
         let text = r#"
             [target]
@@ -884,16 +958,16 @@ mod tests {
         "#;
         fs::write(store.path(), text).expect("write");
 
-        let (config, error) = store.load();
+        let (config, errors) = store.load();
 
-        assert!(error.is_none(), "{error:?}");
+        assert!(errors.is_empty(), "{errors:?}");
         assert_eq!(config.injection, Injection::VirtualMic);
         assert_eq!(
             config.target.map(|target| target.app_name).as_deref(),
             Some("WEBRTC VoiceEngine")
         );
         let virtual_mic = Config::default();
-        store.save(&virtual_mic).expect("save");
+        assert!(store.save(&virtual_mic).is_empty());
         let text = fs::read_to_string(store.path()).expect("read");
         assert!(text.contains("injection = \"virtual-mic\""), "{text}");
         assert_eq!(store.load().0, virtual_mic);
@@ -901,18 +975,18 @@ mod tests {
 
     #[test]
     fn a_corrupt_file_is_backed_up_and_the_defaults_are_used() {
-        let (_dir, store) = store();
+        let (_dir, mut store) = store();
         fs::create_dir_all(store.path().parent().expect("parent")).expect("mkdir");
         fs::write(store.path(), "settings = [this is not toml").expect("write");
 
-        let (config, error) = store.load();
+        let (config, errors) = store.load();
 
         assert_eq!(config, Config::default());
         assert!(
-            matches!(error, Some(ConfigError::Corrupt { .. })),
-            "{error:?}"
+            matches!(errors[..], [ConfigError::Corrupt { .. }]),
+            "{errors:?}"
         );
-        let backup = with_suffix(store.path(), ".bak");
+        let backup = store.path().with_extension("toml.bak");
         assert_eq!(
             fs::read_to_string(backup).expect("backup"),
             "settings = [this is not toml"
@@ -921,8 +995,6 @@ mod tests {
 
     #[test]
     fn missing_and_unknown_fields_are_tolerated() {
-        let (_dir, store) = store();
-        fs::create_dir_all(store.path().parent().expect("parent")).expect("mkdir");
         let text = r#"
             future_top_level = 1
             [settings]
@@ -933,11 +1005,8 @@ mod tests {
             [tabs.sounds."a.wav"]
             future_field = "Ctrl+F13"
         "#;
-        fs::write(store.path(), text).expect("write");
+        let config = parse(text);
 
-        let (config, error) = store.load();
-
-        assert!(error.is_none(), "{error:?}");
         assert_eq!(config.settings.call_volume, 0.5);
         assert_eq!(config.settings.local_volume, 1.0);
         assert_eq!(config.tabs[0].path, Path::new("/sounds"));
@@ -963,12 +1032,10 @@ mod tests {
 
     #[test]
     fn tabs_are_named_after_their_folder() {
-        assert_eq!(TabConfig::for_folder("/a/Memes".into()).name, "Memes");
-        let unnamed = TabConfig {
-            path: "/a/SFX".into(),
-            ..TabConfig::default()
-        };
-        assert_eq!(unnamed.display_name(), "SFX");
+        assert_eq!(
+            TabConfig::for_folder("/a/Memes".into()).display_name(),
+            "Memes"
+        );
     }
 
     #[test]

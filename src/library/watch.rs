@@ -15,6 +15,14 @@ pub enum FolderEvent {
     Contents(PathBuf),
 }
 
+impl FolderEvent {
+    pub fn path(&self) -> &Path {
+        match self {
+            Self::Listing(path) | Self::Contents(path) => path,
+        }
+    }
+}
+
 /// Reports changes in the folders it watches. The app polls it once per frame.
 pub trait FolderWatcher: Send {
     fn watch(&mut self, dir: &Path) -> Result<(), notify::Error>;

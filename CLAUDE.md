@@ -18,12 +18,12 @@ a chosen app's recording stream.
 | Local playback | Separate stream `soundboars-local`, autoconnected to the default sink. Each stream mixes independently over shared decoded `Arc<[f32]>` buffers (no cross-clock mixing). |
 | Hotkeys | `trait HotkeyBackend` with two impls: XDG GlobalShortcuts portal (`ashpd`) and X11 (`global-hotkey`, X11-only; won't fire on Wayland-native focus). Backends report capabilities (e.g. Hyprland's portal ignores `preferred_trigger` → UI shows the Hyprland config bind line instead of a record button). |
 | MIDI | `midir`, MIDI-learn mode, `(port name, channel, note/CC)` mapping, hotplug by polling. |
-| Library | Folder-based: every added folder is a tab, watched with `notify`. Per-sound metadata (name, color, category, hotkey, MIDI, trim, volume) lives in `config.toml`, keyed by path relative to its tab folder. A file can be on the board several times as **clips** (config only, the file is never copied); renaming never renames the file. **Categories** are per tab, one per clip (no tags); the board layout (sections / two panes) and display (tiles / list) are global settings. |
+| Library | Folder-based: every added folder is a tab, watched with `notify`. Per-sound metadata (name, color, category, hotkey, MIDI, trim, volume), the tile order and the categories live in the tab folder's `.soundboars.toml` (so syncing the folder between devices syncs them), keyed by path relative to the folder. Tabs have no custom names (the folder's name). A file can be on the board several times as **clips** (config only, the file is never copied); renaming never renames the file. **Categories** are per tab, one per clip (no tags); the board layout (sections / two panes) and display (tiles / list) are global settings. |
 | Trimming | **Non-destructive**: `start_ms`/`end_ms` stored in config, audio files never modified. Waveform = min/max peaks computed in the background. |
 | URL import | Spawn `yt-dlp -x --audio-format mp3 …` into the chosen tab folder (via a hidden staging folder), parse progress, then open "Edit sound" (trim editor). |
 | Recording | "🎤 Record" dialog → a PipeWire capture stream `soundboars-recorder` (default mic, default sink monitor via `stream.capture.sink`, or a device via `target.object`) → 16-bit 48 kHz stereo WAV (`hound`) in the tab folder, then "Edit sound". |
 | Decoding | `symphonia` (no Opus decoder in 0.6!), resample with `rubato` to 48 kHz stereo f32. |
-| Config | `serde` + `toml` in `$XDG_CONFIG_HOME/soundboars/config.toml` (`directories` crate). |
+| Config | `serde` + `toml`: device settings and the tab list in `$XDG_CONFIG_HOME/soundboars/config.toml` (`directories` crate), each tab's sounds in `<folder>/.soundboars.toml`. |
 | Sharing (planned, milestone 9) | Self-hosted `soundboars-hub` in this repo (cargo workspace: app, hub, shared API types crate). axum + SQLite, blobs on a PVC addressed by sha256 (deduplicated; several shared sounds may point to one blob). Single replica on k3s. No users: API keys `sbk_<id>_<secret>` (only the hash is stored), created/listed/revoked with the hub's CLI via `kubectl exec`, with no admin HTTP API. The **original file** is uploaded with name, volume, trim and tags. Color, hotkey and MIDI stay local. Uploaders can delete their own sounds. The app stores the API key in the Secret Service keychain, never in `config.toml`. |
 
 ## Code style
@@ -127,14 +127,28 @@ scripts/in-container.sh scripts/test-headless.sh run cargo run --example play   
 
 ## App architecture
 
-- `config` (`Config`, `ConfigStore`): one TOML file, every struct `#[serde(default)]` (new fields
-  must have defaults; unknown fields are ignored). Per-sound data: `tabs[i].sounds["<file>"]`
+- `config` (`Config`, `ConfigStore`): in memory one `Config`; on disk (`config/files.rs`)
+  `config.toml` (`ConfigFile`: injection, settings, target, `tabs` = `TabFile { path, collapsed
+  (category names), uncategorized_collapsed }`) plus one `FOLDER_FILE` (`.soundboars.toml`,
+  `FolderFile { categories (names), order, sounds }`) per tab folder, which syncs with the folder.
+  Every struct `#[serde(default)]` (new fields must have defaults; unknown fields are ignored).
+  `config/store.rs`: `ConfigStore` remembers each folder file as last read/written (`synced`,
+  canonical text) and writes only folder files whose data changed and that it has read (never one
+  it couldn't read); a folder that doesn't exist or can't be written keeps its data in
+  `TabFile`'s `sounds`/`order`/`categories` (the old single-file format, which still loads) and the
+  error is shown (once). Loading: the folder file wins, `config.toml`'s data only fills in missing
+  sounds/categories (and the order if it has none); `App::new` saves right away if anything isn't
+  in its folder file yet (migration). `load_tab` reads an added folder's existing file. The
+  watcher's events for `.soundboars.toml*` (`config::is_folder_file`) never reach the library:
+  `App::folder_file_changed` → `reload_folder` (`None` for our own writes, equal text) →
+  `FolderFile::apply_to` (keeps the collapsed state), then hotkeys/triggers resync. Concurrent edits
+  on two devices: the sync tool decides, no merging. Per-sound data: `tabs[i].sounds["<file>"]`
   (`SoundConfig`, keyed by path relative to the tab folder): `name` (shown instead of the file
   name), `color` (`color::TileColor`: a preset name like `"red"` or `"#ff8800"`; invalid values are
   dropped with a warning), `category` (a name from its tab's `categories`; unknown names count as
   uncategorized), volume, trim, hotkey, MIDI, and `clips` (`ClipConfig { id ≥ 1,
   #[serde(flatten)] config }`: more clips of the same file; nested clips and bad ids are dropped
-  on load). `tabs[i].order` is the dragged tile order as `ClipKey`s (`"Airhorn.wav"`,
+  on load); hotkey, shortcut id and MIDI sync too. `tabs[i].order` is the dragged tile order as `ClipKey`s (`"Airhorn.wav"`,
   `"Airhorn.wav#2"`), empty = by name. `tabs[i].categories` (`CategoryConfig { name, collapsed }`,
   blank/repeated names dropped on load) and `tabs[i].uncategorized_collapsed`;
   `settings.board_layout` (`sections`/`two-panes`) and `settings.board_display`

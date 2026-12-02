@@ -6,7 +6,8 @@ device in the call app and it carries your real microphone plus the sounds.
 
 ## Features
 
-- Folders as tabs: add a folder and its sounds show up as tiles; changes on disk appear live.
+- Folders as tabs: add a folder and its sounds show up as tiles; changes on disk appear live. The
+  sounds' settings are saved in the folder, so they sync with it.
 - A virtual microphone, "SoundBoars Microphone", that mixes your default microphone (it follows
   changes of the default) with the sounds. Your real microphone is only opened while an app
   records the virtual one. Alternatively (the "Inject into" picker) sounds can be linked straight
@@ -57,8 +58,12 @@ cargo build --release
 ./target/release/soundboars
 ```
 
-The config lives in `~/.config/soundboars/config.toml` (`$SOUNDBOARS_CONFIG` overrides it). Logs
-go to stderr; `RUST_LOG=debug` shows more.
+The settings and the list of tabs live in `~/.config/soundboars/config.toml` (`$SOUNDBOARS_CONFIG`
+overrides it). Everything about a tab's sounds (names, colors, trims, volumes, categories, order,
+hotkeys and MIDI bindings) lives in a hidden `.soundboars.toml` in its folder, so syncing the folder
+between devices (Syncthing, Nextcloud, …) brings the settings along; changes arriving while
+SoundBoars runs are picked up. If two devices change the same folder at the same time, the sync tool
+decides which version wins. Logs go to stderr; `RUST_LOG=debug` shows more.
 
 ## Age-restricted videos
 
