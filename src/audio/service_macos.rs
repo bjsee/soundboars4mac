@@ -19,7 +19,7 @@ use rtrb::{Consumer, Producer, RingBuffer};
 
 use super::resample::{StereoResampler, pop_stereo, push_stereo};
 use super::target::{RecordingApp, Source};
-use super::{AudioError, CHANNELS, Event, Renders, SAMPLE_RATE};
+use super::{AudioError, CHANNELS, Event, Render, Renders, SAMPLE_RATE};
 
 /// How long the service thread waits for a command before looking at devices again.
 const COMMAND_POLL: Duration = Duration::from_millis(100);
@@ -53,6 +53,51 @@ enum Target {
     VirtualMic,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct TargetChoice {
+    id: Option<String>,
+    mix_microphone: bool,
+    error: Option<&'static str>,
+}
+
+/// Resolves a target against the current device list without touching streams.
+fn choose_target(
+    target: Target,
+    outputs: &[DeviceInfo],
+    virtual_device: Option<&DeviceInfo>,
+) -> TargetChoice {
+    match target {
+        Target::None => TargetChoice {
+            id: None,
+            mix_microphone: false,
+            error: None,
+        },
+        Target::Device(node_id) => match outputs.iter().find(|device| device.node_id == node_id) {
+            Some(device) => TargetChoice {
+                id: Some(device.id.clone()),
+                mix_microphone: false,
+                error: None,
+            },
+            None => TargetChoice {
+                id: None,
+                mix_microphone: false,
+                error: Some("That output device is not available."),
+            },
+        },
+        Target::VirtualMic => match virtual_device {
+            Some(device) => TargetChoice {
+                id: Some(device.id.clone()),
+                mix_microphone: true,
+                error: None,
+            },
+            None => TargetChoice {
+                id: None,
+                mix_microphone: false,
+                error: Some(NO_VIRTUAL_DEVICE),
+            },
+        },
+    }
+}
 enum Command {
     SetTarget(Target),
     Quit,
@@ -247,6 +292,28 @@ fn is_blackhole(device: &DeviceInfo) -> bool {
         .contains("blackhole")
 }
 
+/// The virtual output to use: BlackHole 2ch if present, else another BlackHole, else the first
+/// virtual device.
+fn preferred_virtual(outputs: &[DeviceInfo]) -> Option<&DeviceInfo> {
+    let first = outputs.iter().find(|device| device.virtual_device)?;
+    let blackholes = || {
+        outputs
+            .iter()
+            .filter(|device| device.virtual_device && is_blackhole(device))
+    };
+    blackholes()
+        .find(|device| is_blackhole_2ch(device))
+        .or_else(|| blackholes().next())
+        .or(Some(first))
+}
+
+fn is_blackhole_2ch(device: &DeviceInfo) -> bool {
+    is_blackhole(device)
+        && format!("{} {}", device.name, device.id)
+            .to_lowercase()
+            .contains("2ch")
+}
+
 /// 32-bit FNV-1a, so the same device keeps its id across runs.
 fn node_id(id: &str) -> u32 {
     let mut hash: u32 = 2_166_136_261;
@@ -424,27 +491,12 @@ impl Core {
         let virtual_mic = matches!(target, Target::VirtualMic);
         self.virtual_mic_wanted = virtual_mic;
         self.virtual_mic_device = None;
-        let mix_microphone = virtual_mic;
-        let id = match target {
-            Target::None => None,
-            Target::Device(node_id) => match self.outputs.iter().find(|d| d.node_id == node_id) {
-                Some(device) => Some(device.id.clone()),
-                None => {
-                    self.emit(Event::Error(
-                        "That output device is not available.".to_owned(),
-                    ));
-                    None
-                }
-            },
-            Target::VirtualMic => match self.virtual_output() {
-                Some(device) => Some(device.id.clone()),
-                None => {
-                    self.emit(Event::Error(NO_VIRTUAL_DEVICE.to_owned()));
-                    None
-                }
-            },
-        };
-        let mix_microphone = mix_microphone && id.is_some();
+        let choice = choose_target(target, &self.outputs, self.virtual_output());
+        if let Some(error) = choice.error {
+            self.emit(Event::Error(error.to_owned()));
+        }
+        let mix_microphone = choice.mix_microphone;
+        let id = choice.id;
         if virtual_mic {
             self.virtual_mic_device = id.clone();
         }
@@ -457,14 +509,7 @@ impl Core {
     }
 
     fn virtual_output(&self) -> Option<&DeviceInfo> {
-        let first = self.outputs.iter().find(|device| device.virtual_device)?;
-        Some(
-            self.outputs
-                .iter()
-                .filter(|device| device.virtual_device)
-                .find(|device| is_blackhole(device))
-                .unwrap_or(first),
-        )
+        preferred_virtual(&self.outputs)
     }
 
     /// Re-reads devices and defaults, and tells the app when something changed.
@@ -614,9 +659,11 @@ impl Core {
             let mut routes = self.routes.lock().unwrap_or_else(PoisonError::into_inner);
             if !call_matches {
                 routes.call = new_call_ring;
+                routes.call_epoch = routes.call_epoch.wrapping_add(1);
             }
             if !local_matches {
                 routes.local = new_local_ring;
+                routes.local_epoch = routes.local_epoch.wrapping_add(1);
             }
             routes.shared = shared;
         }
@@ -680,10 +727,8 @@ impl Core {
     fn update_mic(&mut self) {
         let want = self.mix_mic && self.target.is_some();
         if !want {
-            if self.mic.take().is_some()
-                && let Ok(mut routes) = self.routes.lock()
-            {
-                routes.mic = None;
+            if self.mic.take().is_some() {
+                self.set_mic(None);
             }
             return;
         }
@@ -693,10 +738,8 @@ impl Core {
         };
         // Capturing the target itself would feed our own output back.
         if self.target.as_deref() == Some(input_id.as_str()) {
-            if self.mic.take().is_some()
-                && let Ok(mut routes) = self.routes.lock()
-            {
-                routes.mic = None;
+            if self.mic.take().is_some() {
+                self.set_mic(None);
             }
             return;
         }
@@ -714,13 +757,11 @@ impl Core {
         match self.open_input(&device) {
             Ok((slot, consumer, rate)) => {
                 self.mic_generation += 1;
-                if let Ok(mut routes) = self.routes.lock() {
-                    routes.mic = Some(MicQueue {
-                        consumer,
-                        rate,
-                        generation: self.mic_generation,
-                    });
-                }
+                self.set_mic(Some(MicQueue {
+                    consumer,
+                    rate,
+                    generation: self.mic_generation,
+                }));
                 self.mic = Some(MicSlot {
                     device_id: input_id,
                     _stream: slot,
@@ -728,6 +769,13 @@ impl Core {
                 self.mic_error = None;
             }
             Err(error) => self.report_mic_error(&error),
+        }
+    }
+
+    fn set_mic(&self, mic: Option<MicQueue>) {
+        if let Ok(mut routes) = self.routes.lock() {
+            routes.mic = mic;
+            routes.mic_epoch = routes.mic_epoch.wrapping_add(1);
         }
     }
 
@@ -777,18 +825,49 @@ impl Core {
 #[derive(Default)]
 struct Routes {
     call: Option<Producer<f32>>,
+    call_epoch: u64,
     local: Option<Producer<f32>>,
+    local_epoch: u64,
     /// The call ring plays the inject mix; the local mixer is advanced but not audible.
     shared: bool,
     mic: Option<MicQueue>,
+    mic_epoch: u64,
 }
-
 struct MicQueue {
     consumer: Consumer<f32>,
     /// The microphone's sample rate; the consumer holds stereo frames at that rate.
     rate: u32,
     generation: u64,
 }
+
+/// The route ends taken out for one render tick. They go back afterwards unless the service
+/// replaced them meanwhile (the epoch changed), so rendering never holds the `routes` lock.
+#[derive(Default)]
+struct Taken {
+    shared: bool,
+    call_present: bool,
+    call: Option<(Producer<f32>, u64)>,
+    local_present: bool,
+    local: Option<(Producer<f32>, u64)>,
+    mic: Option<(MicQueue, u64)>,
+}
+
+struct Blocks {
+    call: Vec<f32>,
+    local: Vec<f32>,
+    discard: Vec<f32>,
+}
+
+impl Blocks {
+    fn new() -> Self {
+        Self {
+            call: vec![0.0; BLOCK_SAMPLES],
+            local: vec![0.0; BLOCK_SAMPLES],
+            discard: vec![0.0; BLOCK_SAMPLES],
+        }
+    }
+}
+
 /// Whether the stream's ring has room for another block without exceeding the target latency.
 fn needs_block(producer: &Producer<f32>) -> bool {
     let occupied = RING_SAMPLES - producer.slots();
@@ -812,57 +891,106 @@ fn push_block(producer: &mut Producer<f32>, block: &[f32]) {
     }
 }
 
+/// Renders one tick and fills whichever rings have room. The `routes` lock is only held while
+/// taking the route ends out and putting them back.
+fn render_tick(
+    inject: &mut Render,
+    local: &mut Render,
+    routes: &Arc<Mutex<Routes>>,
+    blocks: &mut Blocks,
+    mic_state: &mut MicState,
+) {
+    let mut taken = Taken::default();
+    {
+        let mut guard = routes.lock().unwrap_or_else(PoisonError::into_inner);
+        let routes = &mut *guard;
+        taken.shared = routes.shared;
+        taken.call_present = routes.call.is_some();
+        if taken.call_present
+            && needs_block(routes.call.as_ref().expect("checked"))
+            && let Some(producer) = routes.call.take()
+        {
+            taken.call = Some((producer, routes.call_epoch));
+        }
+        taken.local_present = routes.local.is_some();
+        if !taken.shared
+            && taken.local_present
+            && needs_block(routes.local.as_ref().expect("checked"))
+            && let Some(producer) = routes.local.take()
+        {
+            taken.local = Some((producer, routes.local_epoch));
+        }
+        if taken.call.is_some() {
+            taken.mic = routes.mic.take().map(|mic| (mic, routes.mic_epoch));
+        }
+    }
+
+    if taken.shared {
+        if let Some((call, _)) = taken.call.as_mut() {
+            inject(&mut blocks.call);
+            mic_state.add(taken.mic.as_mut().map(|(mic, _)| mic), &mut blocks.call);
+            push_block(call, &blocks.call);
+        } else if !taken.call_present {
+            inject(&mut blocks.discard);
+        }
+        // The shared device plays the call mix. Keep the local mixer moving (a preview, or a
+        // play that raced the switch) without making it audible twice.
+        local(&mut blocks.discard);
+    } else {
+        if let Some((call, _)) = taken.call.as_mut() {
+            inject(&mut blocks.call);
+            mic_state.add(taken.mic.as_mut().map(|(mic, _)| mic), &mut blocks.call);
+            push_block(call, &blocks.call);
+        } else if !taken.call_present {
+            // The inject mixer must keep running even when it goes nowhere.
+            inject(&mut blocks.discard);
+        }
+        if let Some((producer, _)) = taken.local.as_mut() {
+            local(&mut blocks.local);
+            push_block(producer, &blocks.local);
+        } else if !taken.local_present {
+            local(&mut blocks.discard);
+        }
+    }
+
+    let mut guard = routes.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some((call, epoch)) = taken.call
+        && guard.call.is_none()
+        && guard.call_epoch == epoch
+    {
+        guard.call = Some(call);
+    }
+    if let Some((local, epoch)) = taken.local
+        && guard.local.is_none()
+        && guard.local_epoch == epoch
+    {
+        guard.local = Some(local);
+    }
+    if let Some((mic, epoch)) = taken.mic
+        && guard.mic.is_none()
+        && guard.mic_epoch == epoch
+    {
+        guard.mic = Some(mic);
+    }
+}
+
 /// The thread that keeps both mixers running and fills the streams' rings.
 fn render_loop(renders: Renders, routes: Arc<Mutex<Routes>>, stop: Arc<AtomicBool>) {
     let Renders {
         mut inject,
         mut local,
     } = renders;
-    let mut call_block = vec![0.0; BLOCK_SAMPLES];
-    let mut local_block = vec![0.0; BLOCK_SAMPLES];
-    let mut discard = vec![0.0; BLOCK_SAMPLES];
+    let mut blocks = Blocks::new();
     let mut mic_state = MicState::default();
     let mut next = Instant::now();
     while !stop.load(Ordering::Relaxed) {
-        {
-            let mut guard = routes.lock().unwrap_or_else(PoisonError::into_inner);
-            let routes = &mut *guard;
-            if routes.shared {
-                match routes.call.as_mut() {
-                    Some(call) if needs_block(call) => {
-                        inject(&mut call_block);
-                        mic_state.add(routes.mic.as_mut(), &mut call_block);
-                        push_block(call, &call_block);
-                    }
-                    Some(_) => {}
-                    None => inject(&mut discard),
-                }
-                // The shared device plays the call mix. Keep the local mixer moving (a preview,
-                // or a play that raced the switch) without making it audible twice.
-                local(&mut discard);
-            } else {
-                let call_room = routes.call.as_ref().is_some_and(needs_block);
-                if call_room {
-                    inject(&mut call_block);
-                    mic_state.add(routes.mic.as_mut(), &mut call_block);
-                    if let Some(call) = routes.call.as_mut() {
-                        push_block(call, &call_block);
-                    }
-                } else if routes.call.is_none() {
-                    // The inject mixer must keep running even when it goes nowhere.
-                    inject(&mut discard);
-                }
-                let local_room = routes.local.as_ref().is_some_and(needs_block);
-                if local_room {
-                    local(&mut local_block);
-                    if let Some(local) = routes.local.as_mut() {
-                        push_block(local, &local_block);
-                    }
-                } else if routes.local.is_none() {
-                    local(&mut discard);
-                }
-            }
-        }
+        render_tick(
+            &mut inject,
+            &mut local,
+            &routes,
+            &mut blocks,
+            &mut mic_state,
+        );
         next += RENDER_TICK;
         let now = Instant::now();
         if next > now {
@@ -1006,4 +1134,154 @@ fn input_config(device: &Device) -> Result<SupportedStreamConfig, String> {
         }
     }
     Err(format!("“{name}” does not support 32-bit float input."))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicUsize;
+
+    use rtrb::RingBuffer;
+
+    use super::*;
+
+    fn routes(call: Option<Producer<f32>>, local: Option<Producer<f32>>, shared: bool) -> Routes {
+        Routes {
+            call,
+            call_epoch: 0,
+            local,
+            local_epoch: 0,
+            shared,
+            mic: None,
+            mic_epoch: 0,
+        }
+    }
+
+    fn samples(consumer: &mut Consumer<f32>) -> Vec<f32> {
+        std::iter::from_fn(|| consumer.pop().ok()).collect()
+    }
+
+    #[test]
+    fn a_tick_fills_both_rings_and_puts_the_routes_back() {
+        let (call_producer, mut call_consumer) = RingBuffer::new(RING_SAMPLES);
+        let (local_producer, mut local_consumer) = RingBuffer::new(RING_SAMPLES);
+        let routes = Arc::new(Mutex::new(routes(
+            Some(call_producer),
+            Some(local_producer),
+            false,
+        )));
+        let mut inject: Render = Box::new(|out| out.fill(1.0));
+        let mut local: Render = Box::new(|out| out.fill(2.0));
+        let mut blocks = Blocks::new();
+        let mut mic = MicState::default();
+
+        render_tick(&mut inject, &mut local, &routes, &mut blocks, &mut mic);
+
+        let call = samples(&mut call_consumer);
+        let local = samples(&mut local_consumer);
+        assert_eq!(call.len(), BLOCK_SAMPLES);
+        assert_eq!(local.len(), BLOCK_SAMPLES);
+        assert!(call.iter().all(|&sample| sample == 1.0));
+        assert!(local.iter().all(|&sample| sample == 2.0));
+        let routes = routes.lock().expect("not poisoned");
+        assert!(routes.call.is_some());
+        assert!(routes.local.is_some());
+    }
+
+    #[test]
+    fn a_shared_tick_plays_the_call_mix_and_discards_the_local_one() {
+        let (call_producer, mut call_consumer) = RingBuffer::new(RING_SAMPLES);
+        let (local_producer, mut local_consumer) = RingBuffer::new(RING_SAMPLES);
+        let routes = Arc::new(Mutex::new(routes(
+            Some(call_producer),
+            Some(local_producer),
+            true,
+        )));
+        let mut inject: Render = Box::new(|out| out.fill(1.0));
+        let local_calls = Arc::new(AtomicUsize::new(0));
+        let local_calls_in_callback = Arc::clone(&local_calls);
+        let mut local: Render = Box::new(move |_out| {
+            local_calls_in_callback.fetch_add(1, Ordering::Relaxed);
+        });
+        let mut blocks = Blocks::new();
+        let mut mic = MicState::default();
+
+        render_tick(&mut inject, &mut local, &routes, &mut blocks, &mut mic);
+
+        assert_eq!(samples(&mut call_consumer).len(), BLOCK_SAMPLES);
+        assert!(samples(&mut local_consumer).is_empty());
+        assert_eq!(local_calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn a_route_replaced_while_rendering_is_not_put_back() {
+        let (old_producer, mut old_consumer) = RingBuffer::new(RING_SAMPLES);
+        let (new_producer, mut new_consumer) = RingBuffer::new(RING_SAMPLES);
+        let routes = Arc::new(Mutex::new(routes(Some(old_producer), None, false)));
+        let handler = Arc::clone(&routes);
+        let mut replacement = Some(new_producer);
+        let mut inject: Render = Box::new(move |out| {
+            out.fill(1.0);
+            let mut routes = handler.lock().expect("not poisoned");
+            routes.call = replacement.take();
+            routes.call_epoch += 1;
+        });
+        let mut local: Render = Box::new(|_out| {});
+        let mut blocks = Blocks::new();
+        let mut mic = MicState::default();
+
+        render_tick(&mut inject, &mut local, &routes, &mut blocks, &mut mic);
+
+        assert_eq!(samples(&mut old_consumer).len(), BLOCK_SAMPLES);
+        assert!(samples(&mut new_consumer).is_empty());
+        let routes = routes.lock().expect("not poisoned");
+        assert!(routes.call.is_some());
+        assert_eq!(routes.call_epoch, 1);
+    }
+    fn device(id: &str, name: &str, node_id: u32, virtual_device: bool) -> DeviceInfo {
+        DeviceInfo {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            node_id,
+            virtual_device,
+        }
+    }
+
+    #[test]
+    fn a_virtual_target_without_a_device_is_an_error() {
+        let choice = choose_target(Target::VirtualMic, &[], None);
+        assert_eq!(
+            choice,
+            TargetChoice {
+                id: None,
+                mix_microphone: false,
+                error: Some(NO_VIRTUAL_DEVICE),
+            }
+        );
+    }
+
+    #[test]
+    fn a_device_target_resolves_by_node_id() {
+        let outputs = [device("blackhole", "BlackHole 2ch", 7, true)];
+        let choice = choose_target(Target::Device(7), &outputs, None);
+        assert_eq!(choice.id.as_deref(), Some("blackhole"));
+        assert!(!choice.mix_microphone);
+        assert!(choice.error.is_none());
+
+        let unknown = choose_target(Target::Device(8), &outputs, None);
+        assert!(unknown.id.is_none());
+        assert!(unknown.error.is_some());
+    }
+
+    #[test]
+    fn blackhole_wins_over_other_virtual_devices() {
+        let outputs = [
+            device("teams", "Microsoft Teams Audio", 1, true),
+            device("blackhole16", "BlackHole 16ch", 2, true),
+            device("blackhole2", "BlackHole 2ch", 3, true),
+            device("speakers", "MacBook Pro-Lautsprecher", 4, false),
+        ];
+        let chosen = preferred_virtual(&outputs).expect("a virtual device");
+        assert_eq!(chosen.id, "blackhole2");
+        assert!(preferred_virtual(&outputs[3..]).is_none());
+    }
 }
