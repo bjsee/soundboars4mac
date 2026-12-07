@@ -118,16 +118,19 @@ impl AppState {
         self.tab_clips()
     }
 
-    /// Clips of all tabs whose shown name or file name contains the search, ignoring case.
+    /// Clips of all tabs whose shown name or file name contains the search, ignoring case, in the
+    /// board order.
     pub(super) fn search_results(&self) -> Vec<ClipId> {
         let query = self.search.trim().to_lowercase();
-        (self.library.sounds())
+        let mut results: Vec<ClipId> = (self.library.sounds())
             .flat_map(|sound| self.clips_of(&sound.path))
             .filter(|clip| {
                 self.display_name(clip).to_lowercase().contains(&query)
                     || file_stem(&clip.path).to_lowercase().contains(&query)
             })
-            .collect()
+            .collect();
+        self.sort_clips(&mut results);
+        results
     }
 
     /// The name on the clip's tile: the one given in "Edit sound", else the file name (numbered
@@ -610,9 +613,6 @@ mod tests {
         assert!(f.state.move_clip(&airhorn, &intro, false));
         assert_eq!(shown(&f.state), ["Bruh", "Airhorn", "Intro"]);
         assert!(!f.state.move_clip(&airhorn, &intro, false), "already there");
-        assert!(f.state.sort_by_name());
-        assert_eq!(shown(&f.state), ["Airhorn", "Intro", "Bruh"]);
-        assert!(!f.state.sort_by_name());
     }
 
     #[test]

@@ -18,7 +18,7 @@ a chosen app's recording stream.
 | Local playback | Separate stream `soundboars-local`, autoconnected to the default sink. Each stream mixes independently over shared decoded `Arc<[f32]>` buffers (no cross-clock mixing). |
 | Hotkeys | `trait HotkeyBackend` with two impls: XDG GlobalShortcuts portal (`ashpd`) and X11 (`global-hotkey`, X11-only; won't fire on Wayland-native focus). Backends report capabilities (e.g. Hyprland's portal ignores `preferred_trigger` → UI shows the Hyprland config bind line instead of a record button). |
 | MIDI | `midir`, MIDI-learn mode, `(port name, channel, note/CC)` mapping, hotplug by polling. |
-| Library | Folder-based: every added folder is a tab, watched with `notify`. Per-sound metadata (name, color, category, hotkey, MIDI, trim, volume), the tile order and the categories live in the tab folder's `.soundboars.toml` (so syncing the folder between devices syncs them), keyed by path relative to the folder. Tabs have no custom names (the folder's name). A file can be on the board several times as **clips** (config only, the file is never copied); renaming never renames the file. **Categories** are per tab, one per clip (no tags); the board layout (sections / two panes) and display (tiles / list) are global settings. |
+| Library | Folder-based: every added folder is a tab, watched with `notify`. Per-sound metadata (name, color, category, hotkey, MIDI, trim, volume), the tile order and the categories live in the tab folder's `.soundboars.toml` (so syncing the folder between devices syncs them), keyed by path relative to the folder. Tabs have no custom names (the folder's name). A file can be on the board several times as **clips** (config only, the file is never copied); renaming never renames the file. **Categories** are per tab, one per clip (no tags); the board layout (sections / two panes), display (tiles / list) and order (manual / by name / most played, within each category) are global settings. |
 | Leveling | Every clip is **auto-leveled** over its trimmed range: EBU R128 integrated loudness (`ebur128`, loudest momentary loudness when the gate leaves no integrated value, e.g. very short sounds, padded to 400 ms) to −14 LUFS, a boost capped at +12 dB and never lifting the sample peak above 0 dBFS (cuts unlimited, silence 0 dB). The gain is stored as `SoundConfig::auto_gain_db` (rounded to 0.1 dB, per clip, re-measured when the trim or file changes); a leveled clip plays `volume × 10^(auto_gain_db/20)`, so `volume` is only the user's offset (the editor calls it "Volume offset"). **Legacy** clips (no stored level, `volume != 1.0`: hand-adjusted before leveling) keep playing at `volume` alone and are marked (⚠) until the user picks "Use auto level" (resets `volume` to 1.0) per clip or per tab (after a confirm). Pending = no level, `volume == 1.0`. Mixed app versions on one synced folder aren't supported (an older app ignores `auto_gain_db` and plays leveled clips at the offset only). |
 | Play counts | Every device appends the plays it starts (clicks, hotkeys, MIDI; no previews) to its own log in the tab folder, `.soundboars-plays-<device id>.log` (append-only, never rewritten, so syncing never makes two devices write one file); a clip's count is the sum over all devices' logs. Lines are `<RFC 3339 UTC seconds>\tplay\t<SHA-256 of the file's content>\t<clip id>\t<file name>`: plays belong to the content, so a new file under an old name starts at 0, editing a file resets its count, identical files in one folder share it. Deleted clips' lines stay and are ignored. Clips never take another clip's key: the own clip is id 0 forever, extra clips get random ids, deleting the own clip only hides it. Counts show on tiles/rows with "Show play counts". |
 | Trimming | **Non-destructive**: `start_ms`/`end_ms` stored in config, audio files never modified. Waveform = min/max peaks computed in the background. |
@@ -165,7 +165,8 @@ scripts/in-container.sh scripts/test-headless.sh run cargo run --example play   
   `"Airhorn.wav#2"`), empty = by name. `tabs[i].categories` (`CategoryConfig { name, collapsed }`,
   blank/repeated names dropped on load) and `tabs[i].uncategorized_collapsed`;
   `settings.board_layout` (`sections`/`two-panes`), `settings.board_display`
-  (`tiles`/`list`) and `settings.show_play_counts`. `[device] id, host` in `config.toml` (never
+  (`tiles`/`list`), `settings.board_order` (`manual`/`name`/`plays`) and
+  `settings.show_play_counts`. `[device] id, host` in `config.toml` (never
   synced) names this device's play log (`plays::device::ensure`: a new random id when missing,
   invalid or made on another host, so a copied config doesn't make two machines write one log).
   `$SOUNDBOARS_CONFIG` overrides the path.
@@ -234,20 +235,26 @@ scripts/in-container.sh scripts/test-headless.sh run cargo run --example play   
   while shown) and triggers in columns on the right). Both: the progress bar at the
   bottom, accessible label `"<name>\n<subtitle>"`. Colors: `app/colors.rs` + `ui/tile_color.rs`
   (theme-tuned preset fills, black/white text by contrast, swatch pickers). Order: `app/order.rs`
-  (`arrange`, move, insert after; entries of missing files are kept); clips are dragged onto each
-  other (before/after by pointer half along the axis), not while searching; one category's order is
-  the tab's order filtered. In the sections layout a clip dropped onto a clip of another category
+  (`arrange`, move, insert after; entries of missing files are kept). `settings.board_order`
+  (`BoardOrder::{Manual, Name, Plays}`, the "Order:" dropdown) is applied by
+  `AppState::sort_clips` in `tab_clips` and `search_results`: Manual = the dragged order, Name =
+  display name ignoring case, Plays = `play_count` descending, then by name; the dragged order stays
+  saved for Manual. Clips are dragged onto each other (before/after by pointer half along the
+  axis), not while searching, and reorder only in Manual; one category's order is the tab's order
+  filtered. In the sections layout a clip dropped onto a clip of another category
   also joins it (`SetCategory` before `MoveClip`); dropping onto a section header or pane entry
-  (`ui/sections.rs::drop_target`) only sets the category. "Sort by name" clears the order.
+  (`ui/sections.rs::drop_target`) only sets the category; outside Manual a drop onto a clip only
+  sets the category too.
   Clip menu (`ui::clip_menu`): Edit…, Rename…, Duplicate, Delete…, Category ▸ (the tab's
   categories, Uncategorized, ➕ New category… which takes the clip along), color swatches + custom
-  color, Sort by name. Category menu (`ui::sections::category_menu`, on a header's right-click and
+  color. Category menu (`ui::sections::category_menu`, on a header's right-click and
   "…" button, and a pane entry's right-click): Rename…, Move up/down, Delete category (its sounds
   become uncategorized). Duplicates keep the category.
 - Top bar (`ui/top_bar.rs`): one row with the title, the tabs and "➕ Folder" (in a sideways
   scroll area that gets the room left), the view switches ("Sections | Two panes", "Tiles |
-  List", `Setting::BoardLayout`/`BoardDisplay`), "Add from URL", "🎤 Record" and Settings; the search alone in
-  a full-width row of larger text below. Bottom bar (`ui/bottom_bar.rs`): the "Inject into:"
+  List", `Setting::BoardLayout`/`BoardDisplay`), "Add from URL", "🎤 Record" and Settings; below it
+  the search in larger text, as wide as the row minus the "Order:" dropdown at its right
+  (`Setting::BoardOrder`; it isn't in the first row, which needs its room for the tabs). Bottom bar (`ui/bottom_bar.rs`): the "Inject into:"
   picker (its tooltip names the mixed-in microphone), Stop all, what's playing (truncated to the
   room left), the local and call volumes.
 - Dialogs are OS windows: `ui::dialog::Dialog { view, title, size, resizable }.show(ctx, |ui| …)`

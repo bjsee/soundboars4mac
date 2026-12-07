@@ -20,8 +20,8 @@ use soundboars::audio::{
 };
 use soundboars::color::{Preset, TileColor};
 use soundboars::config::{
-    BoardDisplay, BoardLayout, CategoryConfig, ClipConfig, ClipKey, Config, ConfigStore,
-    FOLDER_FILE, Injection, SavedTarget, SoundConfig, TabConfig, Theme,
+    BoardDisplay, BoardLayout, BoardOrder, CategoryConfig, ClipConfig, ClipKey, Config,
+    ConfigStore, FOLDER_FILE, Injection, SavedTarget, SoundConfig, TabConfig, Theme,
 };
 use soundboars::hotkeys::{
     BackendKind, BindHint, Binding, Capabilities, EventSink, Hotkey, HotkeyBackend, HotkeyEvent,
@@ -2680,18 +2680,57 @@ fn dragging_a_tile_onto_another_reorders_the_tab_and_a_click_still_plays() {
     );
 }
 
+fn choose_order(harness: &mut Harness<'_, AppWindows>, order: &str) {
+    harness.get_by_label("Order:").click();
+    harness.run();
+    harness.get_by_label(order).click();
+    harness.run();
+}
+
 #[test]
-fn sort_by_name_forgets_the_dragged_order() {
+fn the_order_dropdown_sorts_by_name_and_keeps_the_dragged_order() {
     let setup = Setup::new().with_config(|config| {
         config.tabs[0].order = vec![ClipKey::new("Bruh.wav", 0), ClipKey::new("Gone.wav", 0)];
     });
     let mut harness = setup.start();
     assert!(left_of(&harness, "Bruh") < left_of(&harness, "Airhorn"));
 
-    tile_menu(&mut harness, "Airhorn", "Sort by name");
-
+    choose_order(&mut harness, "By name");
     assert!(left_of(&harness, "Airhorn") < left_of(&harness, "Bruh"));
-    assert!(setup.config().tabs[0].order.is_empty());
+    assert_eq!(setup.config().settings.board_order, BoardOrder::Name);
+    assert_eq!(setup.config().tabs[0].order.len(), 2, "kept");
+
+    choose_order(&mut harness, "Manual");
+    assert!(left_of(&harness, "Bruh") < left_of(&harness, "Airhorn"));
+}
+
+#[test]
+fn most_played_sounds_come_first() {
+    let setup = with_distinct_sounds(Setup::new());
+    let theirs = setup.folder("Memes").join(".soundboars-plays-00000001.log");
+    fs::write(theirs, play_lines("Bruh.wav", 2)).expect("write");
+    let mut harness = setup.start();
+    run_until(&mut harness, "their plays", |harness| {
+        memes_play_count(harness, &setup, "Bruh") == 2
+    });
+    assert!(left_of(&harness, "Airhorn") < left_of(&harness, "Bruh"));
+
+    choose_order(&mut harness, "Most played");
+
+    assert!(left_of(&harness, "Bruh") < left_of(&harness, "Airhorn"));
+}
+
+#[test]
+fn the_clip_menu_has_no_sort_by_name() {
+    let setup = Setup::new().with_config(|config| {
+        config.tabs[0].order = vec![ClipKey::new("Bruh.wav", 0)];
+    });
+    let mut harness = setup.start();
+    harness
+        .get_by_label_contains(&tile("Airhorn"))
+        .click_secondary();
+    harness.run();
+    assert!(harness.query_by_label("Sort by name").is_none());
 }
 
 #[test]
@@ -2775,6 +2814,23 @@ fn tiles_dropped_onto_a_header_or_a_tile_of_another_category_join_it() {
         Some("Reactions")
     );
     assert!(left_of(&harness, "Bruh") < left_of(&harness, "Airhorn"));
+}
+
+#[test]
+fn dropping_onto_a_tile_only_changes_the_category_unless_the_order_is_manual() {
+    let setup = setup_with_categories().with_config(|config| {
+        config.settings.board_order = BoardOrder::Name;
+    });
+    let mut harness = setup.start();
+
+    drag_tile(&mut harness, "Bruh", "Airhorn", false);
+
+    assert_eq!(
+        category_of(&setup, "Bruh.wav").as_deref(),
+        Some("Reactions")
+    );
+    assert!(left_of(&harness, "Airhorn") < left_of(&harness, "Bruh"));
+    assert!(setup.config().tabs[0].order.is_empty(), "no reordering");
 }
 
 #[test]

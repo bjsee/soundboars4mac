@@ -13,7 +13,7 @@ use eframe::egui::{
 use super::{clip_menu, tile_color};
 use crate::app::{Action, AppState, ClipId};
 use crate::color::TileColor;
-use crate::config::LevelState;
+use crate::config::{BoardOrder, LevelState};
 
 pub const ROUNDING: f32 = 6.0;
 /// The progress bar's height and its distance from the clip's edges.
@@ -267,11 +267,13 @@ impl Drag<'_> {
             if self.placement.joins_groups && state.group_of(&dragged) != group {
                 actions.push(Action::SetCategory((*dragged).clone(), group.category()));
             }
-            actions.push(Action::MoveClip {
-                dragged: (*dragged).clone(),
-                target: self.clip.clone(),
-                after,
-            });
+            if state.config.settings.board_order == BoardOrder::Manual {
+                actions.push(Action::MoveClip {
+                    dragged: (*dragged).clone(),
+                    target: self.clip.clone(),
+                    after,
+                });
+            }
         }
     }
 

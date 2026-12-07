@@ -74,6 +74,8 @@ pub struct Settings {
     pub board_layout: BoardLayout,
     /// Whether the board shows sounds as tiles or as a list.
     pub board_display: BoardDisplay,
+    /// The order of the clips within each category.
+    pub board_order: BoardOrder,
     /// Tiles and list rows show how often their clip was played.
     pub show_play_counts: bool,
 }
@@ -93,6 +95,7 @@ impl Default for Settings {
             cookies_from_browser: None,
             board_layout: BoardLayout::default(),
             board_display: BoardDisplay::default(),
+            board_order: BoardOrder::default(),
             show_play_counts: false,
         }
     }
@@ -107,6 +110,19 @@ pub enum BoardLayout {
     Sections,
     /// The categories in a pane on the left, the selected one's sounds on the right.
     TwoPanes,
+}
+
+/// The order of the clips within each category.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BoardOrder {
+    /// As dragged ([`TabConfig::order`]).
+    #[default]
+    Manual,
+    /// By shown name, ignoring case.
+    Name,
+    /// Most played first, then by name.
+    Plays,
 }
 
 /// How the board shows sounds.
@@ -548,6 +564,13 @@ mod tests {
     }
 
     #[test]
+    fn the_board_order_is_saved() {
+        let config = parse("[settings]\nboard_order = \"plays\"\n");
+        assert_eq!(config.settings.board_order, BoardOrder::Plays);
+        assert_eq!(Settings::default().board_order, BoardOrder::Manual);
+    }
+
+    #[test]
     fn the_device_is_saved_in_config_toml() {
         let (dir, mut store) = store();
         let mut config = sample(dir.path());
@@ -665,6 +688,7 @@ mod tests {
                 )),
                 board_layout: BoardLayout::TwoPanes,
                 board_display: BoardDisplay::List,
+                board_order: BoardOrder::Plays,
                 show_play_counts: true,
             },
             target: Some(SavedTarget {

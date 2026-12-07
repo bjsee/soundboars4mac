@@ -1,11 +1,13 @@
-//! The order of a tab's tiles: by file name (then clip id) until the user drags one, then as saved
-//! in [`TabConfig::order`](crate::config::TabConfig::order). Clips missing from a saved order
-//! follow in name order; entries of missing files are kept, so a folder that can't be read for a
-//! moment doesn't lose the order.
+//! The order of a tab's tiles. [`BoardOrder::Manual`]: by file name (then clip id) until the user
+//! drags one, then as saved in [`TabConfig::order`](crate::config::TabConfig::order). Clips
+//! missing from a saved order follow in name order; entries of missing files are kept, so a folder
+//! that can't be read for a moment doesn't lose the order. The other orders sort by name or plays
+//! and keep the saved order for switching back.
 
+use std::cmp::Reverse;
 use std::collections::HashMap;
 
-use crate::config::ClipKey;
+use crate::config::{BoardOrder, ClipKey};
 
 use super::AppState;
 use super::clips::ClipId;
@@ -82,7 +84,24 @@ impl AppState {
             .tabs
             .get(self.tab)
             .map(|tab| tab.order.as_slice());
-        arrange(clips.collect(), order.unwrap_or_default())
+        let mut clips = arrange(clips.collect(), order.unwrap_or_default());
+        self.sort_clips(&mut clips);
+        clips
+    }
+
+    /// Sorts `clips` as the board order setting says; [`BoardOrder::Manual`] leaves them.
+    pub fn sort_clips(&self, clips: &mut [ClipId]) {
+        let by_name = |clip: &ClipId| {
+            let name = self.display_name(clip).to_lowercase();
+            (name, clip.path.clone(), clip.clip)
+        };
+        match self.config.settings.board_order {
+            BoardOrder::Manual => {}
+            BoardOrder::Name => clips.sort_by_cached_key(by_name),
+            BoardOrder::Plays => {
+                clips.sort_by_cached_key(|clip| (Reverse(self.play_count(clip)), by_name(clip)))
+            }
+        }
     }
 
     /// Moves the dragged tile right before or `after` the `target` tile of the same tab; returns
@@ -103,15 +122,6 @@ impl AppState {
             return false;
         };
         move_entry(&mut config.order, &shown, &dragged, &target, after)
-    }
-
-    /// Forgets the selected tab's order, so its tiles are sorted by name again. Returns whether
-    /// there was one.
-    pub fn sort_by_name(&mut self) -> bool {
-        let Some(config) = self.config.tabs.get_mut(self.tab) else {
-            return false;
-        };
-        !std::mem::take(&mut config.order).is_empty()
     }
 
     /// Puts the clip `new` right after `source` in their tab's saved order.
@@ -219,5 +229,117 @@ mod tests {
         let mut empty = Vec::new();
         insert_after(&mut empty, &ClipKey::from("a"), ClipKey::from("a#1"));
         assert!(empty.is_empty());
+    }
+
+    mod board_order {
+        use std::fs;
+
+        use crate::app::{AppState, ClipId};
+        use crate::config::{BoardOrder, CategoryConfig, Config, SoundConfig, TabConfig};
+        use crate::plays::format::{FileHash, PlayRecord};
+
+        struct Fixture {
+            dir: tempfile::TempDir,
+            state: AppState,
+        }
+
+        impl Fixture {
+            fn shown(&self) -> Vec<String> {
+                let clips = self.state.visible_clips();
+                clips
+                    .iter()
+                    .map(|clip| self.state.display_name(clip))
+                    .collect()
+            }
+
+            fn played(&mut self, name: &str, count: usize) {
+                let record = PlayRecord {
+                    at: "2026-12-07T14:03:12Z".parse().expect("timestamp"),
+                    hash: FileHash::of(name.as_bytes()),
+                    clip: 0,
+                };
+                let log = self
+                    .dir
+                    .path()
+                    .join(format!(".soundboars-plays-{name}.log"));
+                self.state.plays.replace_log(log, vec![record; count]);
+            }
+        }
+
+        /// One tab: files b, a, C (named "c"), dragged into the order "b a".
+        fn fixture(order: BoardOrder) -> Fixture {
+            let dir = tempfile::tempdir().expect("temp dir");
+            let mut tab = TabConfig::for_folder(dir.path().to_owned());
+            for name in ["b.wav", "a.wav", "C.wav"] {
+                fs::write(dir.path().join(name), name).expect("write");
+                tab.sounds.insert(name.to_owned(), SoundConfig::default());
+            }
+            tab.order = ["b.wav", "a.wav"]
+                .map(crate::config::ClipKey::from)
+                .to_vec();
+            let mut config = Config {
+                tabs: vec![tab],
+                ..Config::default()
+            };
+            config.settings.board_order = order;
+            let mut state = AppState::new(config);
+            for name in ["b.wav", "a.wav", "C.wav"] {
+                let path = dir.path().join(name);
+                state.plays.set_hash(path, FileHash::of(name.as_bytes()));
+            }
+            Fixture { dir, state }
+        }
+
+        #[test]
+        fn manual_keeps_the_dragged_order() {
+            assert_eq!(fixture(BoardOrder::Manual).shown(), ["b", "a", "C"]);
+        }
+
+        #[test]
+        fn by_name_ignores_the_dragged_order_and_case() {
+            let f = fixture(BoardOrder::Name);
+            assert_eq!(f.shown(), ["a", "b", "C"]);
+            assert_eq!(f.state.config.tabs[0].order.len(), 2, "kept for Manual");
+        }
+
+        #[test]
+        fn most_played_first_ties_by_name() {
+            let mut f = fixture(BoardOrder::Plays);
+            f.played("C.wav", 5);
+            f.played("b.wav", 1);
+            assert_eq!(f.shown(), ["C", "b", "a"]);
+            f.played("a.wav", 1);
+            assert_eq!(f.shown(), ["C", "a", "b"], "a and b tie");
+        }
+
+        #[test]
+        fn sections_are_sorted_within_each_category() {
+            let mut f = fixture(BoardOrder::Plays);
+            f.state.config.tabs[0].categories = vec![CategoryConfig::new("Loud")];
+            let a = ClipId::file(f.dir.path().join("a.wav"));
+            let c = ClipId::file(f.dir.path().join("C.wav"));
+            for clip in [&a, &c] {
+                assert!(f.state.set_category(clip, Some("Loud")));
+            }
+            f.played("a.wav", 2);
+            let sections: Vec<Vec<String>> = (f.state.sections().iter())
+                .map(|section| {
+                    (section.clips.iter().map(|clip| f.state.display_name(clip))).collect()
+                })
+                .collect();
+            assert_eq!(sections, [vec!["a", "C"], vec!["b"]]);
+        }
+
+        #[test]
+        fn search_results_follow_the_order() {
+            let mut f = fixture(BoardOrder::Plays);
+            f.played("b.wav", 3);
+            for name in ["a.wav", "b.wav", "C.wav"] {
+                let clip = ClipId::file(f.dir.path().join(name));
+                f.state.sound_config_mut(&clip).expect("listed").name = Some(format!("x {name}"));
+            }
+            f.state.search = "x".to_owned();
+            assert_eq!(f.shown(), ["x b.wav", "x a.wav", "x C.wav"]);
+        }
     }
 }

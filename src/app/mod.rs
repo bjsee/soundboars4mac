@@ -33,7 +33,8 @@ use crate::audio::decode::probe_duration;
 use crate::audio::{EngineEvent, Retrigger, Waveform};
 use crate::color::TileColor;
 use crate::config::{
-    BoardDisplay, BoardLayout, ConfigStore, Injection, SavedTarget, Settings, Theme, is_folder_file,
+    BoardDisplay, BoardLayout, BoardOrder, ConfigStore, Injection, SavedTarget, Settings, Theme,
+    is_folder_file,
 };
 use crate::hotkeys::{BackendKind, Hotkey};
 use crate::import::{BrowserCookies, DownloadEvent, Downloader};
@@ -119,8 +120,6 @@ pub enum Action {
         target: ClipId,
         after: bool,
     },
-    /// Sorts the selected tab's tiles by name again, forgetting their dragged order.
-    SortByName,
     /// Puts the clip into a category of its tab, or none.
     SetCategory(ClipId, Option<String>),
     /// Opens the "New category" window for the clip's tab (else the selected one); the clip, if
@@ -165,6 +164,7 @@ pub enum Setting {
     CookiesFromBrowser(Option<BrowserCookies>),
     BoardLayout(BoardLayout),
     BoardDisplay(BoardDisplay),
+    BoardOrder(BoardOrder),
     ShowPlayCounts(bool),
 }
 
@@ -181,6 +181,7 @@ impl Setting {
             Self::CookiesFromBrowser(cookies) => settings.cookies_from_browser = cookies,
             Self::BoardLayout(layout) => settings.board_layout = layout,
             Self::BoardDisplay(display) => settings.board_display = display,
+            Self::BoardOrder(order) => settings.board_order = order,
             Self::ShowPlayCounts(show) => settings.show_play_counts = show,
         }
     }
@@ -198,6 +199,7 @@ impl Setting {
             | Self::CookiesFromBrowser(_)
             | Self::BoardLayout(_)
             | Self::BoardDisplay(_)
+            | Self::BoardOrder(_)
             | Self::ShowPlayCounts(_) => {}
         }
     }
@@ -409,7 +411,6 @@ impl App {
                 target,
                 after,
             } => self.unsaved |= self.state.move_clip(&dragged, &target, after),
-            Action::SortByName => self.unsaved |= self.state.sort_by_name(),
             Action::SetCategory(clip, category) => {
                 self.unsaved |= self.state.set_category(&clip, category.as_deref());
             }

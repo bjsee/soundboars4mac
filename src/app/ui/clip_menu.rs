@@ -25,17 +25,6 @@ pub fn show(ui: &mut egui::Ui, state: &AppState, clip: &ClipId, actions: &mut Ve
     category_menu(ui, state, clip, actions);
     ui.separator();
     color_menu(ui, state, clip, actions);
-    if !state.is_searching() {
-        ui.separator();
-        let sorted = (state.config.tabs.get(state.tab)).is_none_or(|tab| tab.order.is_empty());
-        if ui
-            .add_enabled(!sorted, egui::Button::new("Sort by name"))
-            .clicked()
-        {
-            actions.push(Action::SortByName);
-            ui.close();
-        }
-    }
 }
 
 /// "Category": the categories of the clip's tab, none, or a new one.
