@@ -1,12 +1,15 @@
 //! One row with the title, the tabs, the board's view switches, "Add from URL", "Record" and
-//! Settings; the search below in a row of its own.
+//! Settings; below it the search, with the board order at its right.
 
 use eframe::egui::{self, FontId, Margin};
 
 use crate::app::{Action, AppState, Setting};
-use crate::config::{BoardDisplay, BoardLayout};
+use crate::config::{BoardDisplay, BoardLayout, BoardOrder};
 
 const SEARCH_SIZE: f32 = 16.0;
+/// The room the order picker next to the search needs.
+const ORDER_PICKER_WIDTH: f32 = 190.0;
+const ORDER_COMBO_WIDTH: f32 = 110.0;
 
 pub fn show(ui: &mut egui::Ui, state: &AppState, actions: &mut Vec<Action>) {
     egui::Panel::top("top")
@@ -42,7 +45,10 @@ pub fn show(ui: &mut egui::Ui, state: &AppState, actions: &mut Vec<Action>) {
                 });
             });
             ui.add_space(6.0);
-            search(ui, state, actions);
+            ui.horizontal(|ui| {
+                search(ui, state, actions);
+                order_picker(ui, state, actions);
+            });
             ui.add_space(2.0);
         });
 }
@@ -77,6 +83,20 @@ fn tabs(ui: &mut egui::Ui, state: &AppState, actions: &mut Vec<Action>) {
                 actions.push(Action::RemoveTab(index));
                 ui.close();
             }
+            let marked = !state.legacy_clips(index).is_empty();
+            if ui
+                .add_enabled(
+                    marked,
+                    egui::Button::new("Use auto level for all marked sounds…"),
+                )
+                .on_hover_text(
+                    "Reset the volume of hand-adjusted sounds and level them automatically",
+                )
+                .clicked()
+            {
+                actions.push(Action::AskLevelAll(index));
+                ui.close();
+            }
         });
     }
     if ui
@@ -86,6 +106,36 @@ fn tabs(ui: &mut egui::Ui, state: &AppState, actions: &mut Vec<Action>) {
     {
         actions.push(Action::AddFolder);
     }
+}
+
+const ORDERS: [(BoardOrder, &str); 3] = [
+    (BoardOrder::Manual, "Manual"),
+    (BoardOrder::Name, "By name"),
+    (BoardOrder::Plays, "Most played"),
+];
+
+fn order_picker(ui: &mut egui::Ui, state: &AppState, actions: &mut Vec<Action>) {
+    let current = state.config.settings.board_order;
+    let label =
+        |order| (ORDERS.iter()).find_map(|&(option, label)| (option == order).then_some(label));
+    ui.horizontal(|ui| {
+        let caption = ui.label("Order:");
+        egui::ComboBox::from_id_salt("board order")
+            .width(ORDER_COMBO_WIDTH)
+            .selected_text(label(current).unwrap_or_default())
+            .show_ui(ui, |ui| {
+                for (order, text) in ORDERS {
+                    if ui.selectable_label(order == current, text).clicked() && order != current {
+                        actions.push(Action::ChangeSetting(Setting::BoardOrder(order)));
+                    }
+                }
+            })
+            .response
+            .labelled_by(caption.id)
+            .on_hover_text(
+                "The order of the sounds in each category; dragging sorts only in Manual",
+            );
+    });
 }
 
 /// "Sections | Two panes" and "Tiles | List", right to left.
@@ -148,7 +198,7 @@ fn search(ui: &mut egui::Ui, state: &AppState, actions: &mut Vec<Action>) {
             .hint_text("🔍 Search all sounds…")
             .font(FontId::proportional(SEARCH_SIZE))
             .margin(Margin::symmetric(10, 6))
-            .desired_width(f32::INFINITY),
+            .desired_width(ui.available_width() - ORDER_PICKER_WIDTH),
     );
     if response.changed() {
         actions.push(Action::Search(query));

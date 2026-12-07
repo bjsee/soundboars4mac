@@ -30,6 +30,15 @@ toml = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 hound = "3"
+# Deleted sounds go to the desktop's trash.
+trash = "5"
+# Loudness measurement (EBU R128) for auto leveling.
+ebur128 = "0.1"
+# Play counts: logs key plays by the file content's hash and carry RFC 3339 timestamps; device
+# ids are random.
+sha2 = "0.11"
+jiff = { version = "1", default-features = false, features = ["std"] }
+getrandom = "0.4"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # CoreAudio output, capture and system-audio loopback (macOS 14.6+).

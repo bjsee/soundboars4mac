@@ -139,7 +139,9 @@ fn wait_until_finished(engine: &AudioEngine) -> anyhow::Result<()> {
             EngineEvent::RecordingApps(_)
             | EngineEvent::Microphone(_)
             | EngineEvent::Sources(_)
-            | EngineEvent::Waveform { .. } => {}
+            | EngineEvent::Waveform { .. }
+            | EngineEvent::Level { .. }
+            | EngineEvent::LevelFailed { .. } => {}
         }
     }
     bail!("the audio engine stopped")

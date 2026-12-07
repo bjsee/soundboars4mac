@@ -1,5 +1,5 @@
 //! Clips as a list: one full-width row each, colored like its tile, with the name on the left and
-//! the length and triggers in columns on the right.
+//! the length, the play count (while shown) and the triggers in columns on the right.
 
 use std::time::Instant;
 
@@ -14,6 +14,7 @@ const PADDING: f32 = 10.0;
 const NAME_SIZE: f32 = 14.0;
 const DETAIL_SIZE: f32 = 12.0;
 const LENGTH_WIDTH: f32 = 70.0;
+const PLAYS_WIDTH: f32 = 56.0;
 const TRIGGERS_WIDTH: f32 = 170.0;
 const COLUMN_GAP: f32 = 16.0;
 
@@ -43,7 +44,11 @@ fn paint(ui: &egui::Ui, painter: &egui::Painter, rect: Rect, content: &Content, 
     painter.rect(rect, ROUNDING, look.fill, look.stroke, StrokeKind::Inside);
     let inner = rect.shrink2(Vec2::new(PADDING, 0.0));
     let triggers_left = inner.right() - TRIGGERS_WIDTH;
-    let length_right = triggers_left - COLUMN_GAP;
+    let plays_right = triggers_left - COLUMN_GAP;
+    let length_right = match content.plays {
+        Some(_) => plays_right - PLAYS_WIDTH - COLUMN_GAP,
+        None => plays_right,
+    };
     let name_width = length_right - LENGTH_WIDTH - COLUMN_GAP - inner.left();
 
     let name_font = FontId::proportional(NAME_SIZE);
@@ -64,6 +69,16 @@ fn paint(ui: &egui::Ui, painter: &egui::Painter, rect: Rect, content: &Content, 
         length,
         look.footer,
     );
+
+    if let Some(plays) = &content.plays {
+        let plays = clip_widget::one_line(ui, plays, detail.clone(), look.footer, PLAYS_WIDTH);
+        let plays_left = plays_right - plays.size().x;
+        painter.galley(
+            left_centered(plays_left, rect, plays.size()),
+            plays,
+            look.footer,
+        );
+    }
 
     let triggers =
         clip_widget::one_line(ui, &content.triggers, detail, look.footer, TRIGGERS_WIDTH);

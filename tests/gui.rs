@@ -11,7 +11,7 @@ use eframe::egui::{Key, Modifiers, PointerButton, Pos2, Vec2, ViewportEvent, Vie
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
 use soundboars::app::{
-    App, AppWindows, AudioBackend, FolderPicker, HotkeyBackends, Player, Services,
+    App, AppWindows, AudioBackend, ClipId, FolderPicker, HotkeyBackends, Player, Services,
     VIRTUAL_MIC_LABEL,
 };
 use soundboars::audio::{
@@ -20,17 +20,19 @@ use soundboars::audio::{
 };
 use soundboars::color::{Preset, TileColor};
 use soundboars::config::{
-    BoardDisplay, BoardLayout, CategoryConfig, ClipConfig, ClipKey, Config, ConfigStore, Injection,
-    SavedTarget, SoundConfig, TabConfig, Theme,
+    BoardDisplay, BoardLayout, BoardOrder, CategoryConfig, ClipConfig, ClipKey, Config,
+    ConfigStore, FOLDER_FILE, Injection, SavedTarget, SoundConfig, TabConfig, Theme,
 };
 use soundboars::hotkeys::{
     BackendKind, BindHint, Binding, Capabilities, EventSink, Hotkey, HotkeyBackend, HotkeyEvent,
 };
 use soundboars::import::{Browser, BrowserCookies, DownloadEvent, Downloader, Stage};
+use soundboars::library::trash::{Trash, TrashError};
 use soundboars::library::watch::{FolderEvent, FolderWatcher};
 use soundboars::midi::{
     Connection, MidiBinding, MidiControl, MidiDevice, MidiError, MidiInput, MidiPort, OnMessage,
 };
+use soundboars::plays::format::{FileHash, PlayRecord, format_line};
 use soundboars::record::{RecordEvent, RecordSource, Recorder};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -39,6 +41,11 @@ enum Call {
     StopAll,
     StopPreview,
     LoadWaveform(PathBuf),
+    MeasureLevel {
+        path: PathBuf,
+        clip: u32,
+        trim: Option<Trim>,
+    },
     SetCallVolume(f32),
     SetLocalVolume(f32),
     SetLocalEnabled(bool),
@@ -82,6 +89,10 @@ struct World {
     /// `"stop"` and `"cancel"`, in the order the recorder was told.
     recorder_calls: Vec<&'static str>,
     record_events: Vec<RecordEvent>,
+    /// Every file moved to the (fake) trash.
+    trashed: Vec<PathBuf>,
+    /// Why trashing fails, if it should.
+    trash_error: Option<String>,
 }
 
 #[derive(Clone, Default)]
@@ -98,6 +109,14 @@ impl Shared {
 
     fn calls(&self) -> Vec<Call> {
         self.with(|world| world.calls.clone())
+    }
+
+    /// The calls without the auto level measurements, which every library change asks for.
+    fn calls_without_levels(&self) -> Vec<Call> {
+        let calls = self.calls().into_iter();
+        calls
+            .filter(|call| !matches!(call, Call::MeasureLevel { .. }))
+            .collect()
     }
 
     fn clear_calls(&self) {
@@ -119,6 +138,13 @@ impl AudioBackend for FakeAudio {
     }
     fn load_waveform(&self, path: &Path) {
         self.0.call(Call::LoadWaveform(path.to_owned()));
+    }
+    fn measure_level(&self, path: &Path, clip: u32, trim: Option<Trim>) {
+        self.0.call(Call::MeasureLevel {
+            path: path.to_owned(),
+            clip,
+            trim,
+        });
     }
     fn preload(&self, paths: Vec<PathBuf>) {
         self.0.with(|world| world.preloaded = paths);
@@ -299,13 +325,37 @@ impl Recorder for FakeRecorder {
     }
 }
 
+/// Removes the file like the real trash would, or fails with `World::trash_error`.
+struct FakeTrash(Shared);
+
+impl Trash for FakeTrash {
+    fn trash(&self, path: &Path) -> Result<(), TrashError> {
+        if let Some(error) = self.0.with(|world| world.trash_error.clone()) {
+            return Err(TrashError::new(error));
+        }
+        fs::remove_file(path).expect("the trashed file exists");
+        self.0.with(|world| world.trashed.push(path.to_owned()));
+        Ok(())
+    }
+}
+
 /// Two tabs: `Memes` (Airhorn, Bruh) and `SFX` (Applause, Horn). Airhorn has a volume and a trim.
 /// One MIDI port, the MPD218.
 struct Setup {
     dir: tempfile::TempDir,
     shared: Shared,
     midi: FakeMidi,
-    store: ConfigStore,
+    config_path: PathBuf,
+}
+
+/// Saves `config` as a fresh app would: every folder file is written.
+fn save(config_path: &Path, config: &Config) {
+    let mut store = ConfigStore::new(config_path.to_owned());
+    for tab in &config.tabs {
+        store.load_tab(tab.path.clone());
+    }
+    let errors = store.save(config);
+    assert!(errors.is_empty(), "{errors:?}");
 }
 
 impl Setup {
@@ -332,14 +382,14 @@ impl Setup {
                 ..SoundConfig::default()
             },
         );
-        let store = ConfigStore::new(dir.path().join("config/config.toml"));
+        let config_path = dir.path().join("config/config.toml");
         let mut config = Config {
             tabs: vec![memes_tab, TabConfig::for_folder(sfx)],
             ..Config::default()
         };
         // Not the session's default, which depends on where the tests run.
         config.settings.hotkey_backend = Some(test_backend());
-        store.save(&config).expect("save config");
+        save(&config_path, &config);
         let midi = FakeMidi::default();
         midi.with(|world| {
             world.ports.push(MidiPort {
@@ -351,14 +401,14 @@ impl Setup {
             dir,
             shared: Shared::default(),
             midi,
-            store,
+            config_path,
         }
     }
 
     fn with_config(self, change: impl FnOnce(&mut Config)) -> Self {
         let mut config = self.config();
         change(&mut config);
-        self.store.save(&config).expect("save config");
+        save(&self.config_path, &config);
         self
     }
 
@@ -367,8 +417,8 @@ impl Setup {
     }
 
     fn config(&self) -> Config {
-        let (config, error) = self.store.load();
-        assert!(error.is_none(), "{error:?}");
+        let (config, errors) = ConfigStore::new(self.config_path.clone()).load();
+        assert!(errors.is_empty(), "{errors:?}");
         config
     }
 
@@ -384,11 +434,12 @@ impl Setup {
             audio,
             watcher: Box::new(FakeWatcher(self.shared.clone())),
             folder_picker: Box::new(FakePicker(self.shared.clone())),
-            config: self.store.clone(),
+            config: ConfigStore::new(self.config_path.clone()),
             hotkeys: Box::new(FakeHotkeys(self.shared.clone())),
             midi: Box::new(self.midi.clone()),
             downloader: Box::new(FakeDownloader(self.shared.clone())),
             recorder: Box::new(FakeRecorder(self.shared.clone())),
+            trash: Box::new(FakeTrash(self.shared.clone())),
         };
         let mut harness = Harness::builder()
             .with_size([1000.0, 700.0])
@@ -815,7 +866,7 @@ fn folders_can_be_added_and_removed_as_tabs() {
         .config()
         .tabs
         .into_iter()
-        .map(|tab| tab.name)
+        .map(|tab| tab.display_name())
         .collect();
     assert_eq!(tabs, ["Memes", "SFX", "Music"]);
 
@@ -834,7 +885,7 @@ fn folders_can_be_added_and_removed_as_tabs() {
         .config()
         .tabs
         .into_iter()
-        .map(|tab| tab.name)
+        .map(|tab| tab.display_name())
         .collect();
     assert_eq!(tabs, ["Memes", "Music"]);
     assert!(setup.folder("SFX").join("Horn.wav").exists());
@@ -857,7 +908,84 @@ fn folder_changes_update_tiles_and_invalidate_sounds() {
     harness.run();
 
     assert!(harness.query_by_label(&tile("Vine Boom")).is_some());
-    assert_eq!(setup.shared.calls(), [Call::Invalidate(path)]);
+    assert_eq!(
+        setup.shared.calls_without_levels(),
+        [Call::Invalidate(path.clone())]
+    );
+    assert_eq!(
+        setup.shared.calls().last(),
+        Some(&Call::MeasureLevel {
+            path,
+            clip: 0,
+            trim: None
+        }),
+        "measured again after the change"
+    );
+}
+
+/// Writes `change` of the folder's data into its folder file, as another device would.
+fn change_elsewhere(folder: &Path, change: impl FnOnce(&mut TabConfig)) {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let mut store = ConfigStore::new(dir.path().join("config.toml"));
+    let (mut tab, error) = store.load_tab(folder.to_owned());
+    assert!(error.is_none(), "{error:?}");
+    change(&mut tab);
+    let config = Config {
+        tabs: vec![tab],
+        ..Config::default()
+    };
+    let errors = store.save(&config);
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+fn named(name: &str) -> SoundConfig {
+    SoundConfig {
+        name: Some(name.to_owned()),
+        ..SoundConfig::default()
+    }
+}
+
+#[test]
+fn a_folder_file_changed_elsewhere_is_reloaded() {
+    let setup = Setup::new();
+    let mut harness = setup.start();
+    setup.shared.clear_calls();
+    let memes = setup.folder("Memes");
+
+    change_elsewhere(&memes, |tab| {
+        tab.sounds.insert("Bruh.wav".to_owned(), named("Synced"));
+    });
+    let path = memes.join(FOLDER_FILE);
+    setup.shared.with(|world| {
+        world.folder_events.push(FolderEvent::Listing(path.clone()));
+        world.folder_events.push(FolderEvent::Contents(path));
+    });
+    harness.run();
+
+    assert!(harness.query_by_label(&tile("Synced")).is_some());
+    assert!(harness.query_by_label(&tile("Bruh")).is_none());
+    assert_eq!(setup.shared.calls(), [], "not a sound");
+    assert_eq!(saved_airhorn(&setup).volume, 0.5, "the rest stays");
+}
+
+#[test]
+fn an_added_folder_brings_the_sounds_settings_from_its_folder_file() {
+    let setup = Setup::new();
+    let music = setup.folder("Music");
+    fs::create_dir(&music).expect("mkdir");
+    fs::write(music.join("Intro.wav"), b"").expect("write");
+    change_elsewhere(&music, |tab| {
+        tab.sounds.insert("Intro.wav".to_owned(), named("Opening"));
+    });
+    setup
+        .shared
+        .with(|world| world.folder_to_pick = Some(music.clone()));
+    let mut harness = setup.start();
+
+    harness.get_by_label("➕ Folder").click();
+    harness.run();
+
+    assert!(harness.query_by_label(&tile("Opening")).is_some());
 }
 
 #[test]
@@ -1063,6 +1191,17 @@ fn tile_menu(harness: &mut Harness<'_, AppWindows>, name: &str, item: &str) {
     harness.run();
 }
 
+/// Deletes the tile labelled `name` through its menu and the "Delete sound" window.
+fn delete_tile(harness: &mut Harness<'_, AppWindows>, name: &str) {
+    tile_menu(harness, name, DELETE_ITEM);
+    harness.get_by_label(DELETE).click();
+    harness.run();
+}
+
+const DELETE_ITEM: &str = "🗑 Delete…";
+const DELETE: &str = "🗑 Delete";
+const DELETE_DIALOG: &str = "Delete sound";
+
 /// Clicks the tile labelled `name` and returns what it played.
 fn click_tile(setup: &Setup, harness: &mut Harness<'_, AppWindows>, name: &str) -> Vec<Call> {
     setup.shared.clear_calls();
@@ -1119,10 +1258,12 @@ fn a_duplicated_clip_is_trimmed_on_its_own_and_plays_its_own_part() {
     // Its name is the default name of the file's second clip, so it isn't stored.
     assert!(harness.query_by_label(&tile("Airhorn (2)")).is_some());
     let saved = saved_airhorn(&setup);
+    let id = saved.clips.first().map(|clip| clip.id).unwrap_or_default();
+    assert_ne!(id, 0);
     assert_eq!(
         saved.clips,
         [ClipConfig {
-            id: 1,
+            id,
             config: SoundConfig {
                 name: None,
                 volume: 0.5,
@@ -1146,7 +1287,7 @@ fn a_duplicated_clip_is_trimmed_on_its_own_and_plays_its_own_part() {
     );
     assert_eq!(
         click_tile(&setup, &mut harness, "Airhorn (2)"),
-        [airhorn_clip(&setup, 1, 500)]
+        [airhorn_clip(&setup, id, 500)]
     );
 }
 
@@ -1172,18 +1313,7 @@ fn deleting_a_clip_removes_its_tile_and_its_global_shortcut() {
             binding("play-airhorn-2", "Play Intro", None),
         ]
     );
-    harness
-        .get_by_label_contains(&tile("Airhorn"))
-        .click_secondary();
-    harness.run();
-    assert!(
-        harness.query_by_label("Delete clip").is_none(),
-        "the file's own clip can't be deleted"
-    );
-    harness.key_press(Key::Escape);
-    harness.run();
-
-    tile_menu(&mut harness, "Intro", "Delete clip");
+    delete_tile(&mut harness, "Intro");
 
     assert!(harness.query_by_label_contains("Intro\n").is_none());
     assert!(harness.query_by_label(&tile("Airhorn")).is_some());
@@ -1222,7 +1352,7 @@ fn deleting_the_clip_open_in_the_editor_closes_it() {
     assert!(harness.query_by_label(EDITOR).is_some());
     assert_eq!(harness.get_by_label("Name:").value().as_deref(), Some("D"));
 
-    tile_menu(&mut harness, "D", "Delete clip");
+    delete_tile(&mut harness, "D");
 
     assert!(harness.query_by_label(EDITOR).is_none());
     let names: Vec<Option<String>> = (saved_airhorn(&setup).clips.into_iter())
@@ -2232,7 +2362,10 @@ fn a_downloaded_sound_opens_in_the_editor_in_its_tab() {
 
     assert!(harness.query_by_label(URL_DIALOG).is_none());
     assert!(harness.query_by_label("Edit sound – Clip.mp3").is_some());
-    assert_eq!(setup.shared.calls(), [Call::LoadWaveform(clip)]);
+    assert_eq!(
+        setup.shared.calls_without_levels(),
+        [Call::LoadWaveform(clip)]
+    );
     assert!(
         harness.query_by_label(&tile("Applause")).is_some(),
         "SFX is shown"
@@ -2469,7 +2602,7 @@ fn deleting_the_clip_being_renamed_closes_the_rename_dialog() {
         Some("C"),
         "replaces the one for D"
     );
-    tile_menu(&mut harness, "C", "Delete clip");
+    delete_tile(&mut harness, "C");
 
     assert!(harness.query_by_label(RENAME).is_none());
 }
@@ -2520,7 +2653,7 @@ fn the_tile_menu_colors_a_tile_and_it_is_saved() {
         saved_airhorn(&setup).color,
         Some(TileColor::Preset(Preset::Red))
     );
-    let text = fs::read_to_string(setup.store.path()).expect("read");
+    let text = fs::read_to_string(setup.folder("Memes").join(FOLDER_FILE)).expect("read");
     assert!(text.contains("color = \"red\""), "{text}");
 
     tile_menu(&mut harness, "Airhorn", "None");
@@ -2612,18 +2745,57 @@ fn dragging_a_tile_onto_another_reorders_the_tab_and_a_click_still_plays() {
     );
 }
 
+fn choose_order(harness: &mut Harness<'_, AppWindows>, order: &str) {
+    harness.get_by_label("Order:").click();
+    harness.run();
+    harness.get_by_label(order).click();
+    harness.run();
+}
+
 #[test]
-fn sort_by_name_forgets_the_dragged_order() {
+fn the_order_dropdown_sorts_by_name_and_keeps_the_dragged_order() {
     let setup = Setup::new().with_config(|config| {
         config.tabs[0].order = vec![ClipKey::new("Bruh.wav", 0), ClipKey::new("Gone.wav", 0)];
     });
     let mut harness = setup.start();
     assert!(left_of(&harness, "Bruh") < left_of(&harness, "Airhorn"));
 
-    tile_menu(&mut harness, "Airhorn", "Sort by name");
-
+    choose_order(&mut harness, "By name");
     assert!(left_of(&harness, "Airhorn") < left_of(&harness, "Bruh"));
-    assert!(setup.config().tabs[0].order.is_empty());
+    assert_eq!(setup.config().settings.board_order, BoardOrder::Name);
+    assert_eq!(setup.config().tabs[0].order.len(), 2, "kept");
+
+    choose_order(&mut harness, "Manual");
+    assert!(left_of(&harness, "Bruh") < left_of(&harness, "Airhorn"));
+}
+
+#[test]
+fn most_played_sounds_come_first() {
+    let setup = with_distinct_sounds(Setup::new());
+    let theirs = setup.folder("Memes").join(".soundboars-plays-00000001.log");
+    fs::write(theirs, play_lines("Bruh.wav", 2)).expect("write");
+    let mut harness = setup.start();
+    run_until(&mut harness, "their plays", |harness| {
+        memes_play_count(harness, &setup, "Bruh") == 2
+    });
+    assert!(left_of(&harness, "Airhorn") < left_of(&harness, "Bruh"));
+
+    choose_order(&mut harness, "Most played");
+
+    assert!(left_of(&harness, "Bruh") < left_of(&harness, "Airhorn"));
+}
+
+#[test]
+fn the_clip_menu_has_no_sort_by_name() {
+    let setup = Setup::new().with_config(|config| {
+        config.tabs[0].order = vec![ClipKey::new("Bruh.wav", 0)];
+    });
+    let mut harness = setup.start();
+    harness
+        .get_by_label_contains(&tile("Airhorn"))
+        .click_secondary();
+    harness.run();
+    assert!(harness.query_by_label("Sort by name").is_none());
 }
 
 #[test]
@@ -2707,6 +2879,23 @@ fn tiles_dropped_onto_a_header_or_a_tile_of_another_category_join_it() {
         Some("Reactions")
     );
     assert!(left_of(&harness, "Bruh") < left_of(&harness, "Airhorn"));
+}
+
+#[test]
+fn dropping_onto_a_tile_only_changes_the_category_unless_the_order_is_manual() {
+    let setup = setup_with_categories().with_config(|config| {
+        config.settings.board_order = BoardOrder::Name;
+    });
+    let mut harness = setup.start();
+
+    drag_tile(&mut harness, "Bruh", "Airhorn", false);
+
+    assert_eq!(
+        category_of(&setup, "Bruh.wav").as_deref(),
+        Some("Reactions")
+    );
+    assert!(left_of(&harness, "Airhorn") < left_of(&harness, "Bruh"));
+    assert!(setup.config().tabs[0].order.is_empty(), "no reordering");
 }
 
 #[test]
@@ -2943,7 +3132,10 @@ fn a_recording_is_saved_and_opens_in_the_editor() {
     report_recording(&setup, &mut harness, RecordEvent::Done(file.clone()));
     assert!(harness.query_by_label(RECORD_DIALOG).is_none());
     assert!(harness.query_by_label("Edit sound – Laugh.wav").is_some());
-    assert_eq!(setup.shared.calls(), [Call::LoadWaveform(file)]);
+    assert_eq!(
+        setup.shared.calls_without_levels(),
+        [Call::LoadWaveform(file)]
+    );
 }
 
 #[test]
@@ -2988,4 +3180,505 @@ fn closing_the_record_dialog_drops_the_recording() {
     harness.run_steps(STEPS);
     assert!(harness.query_by_label(RECORD_DIALOG).is_none());
     assert_eq!(recorder_calls(&setup), ["cancel", "cancel"]);
+}
+
+// Deleting sounds, with a fake trash.
+
+fn trashed(setup: &Setup) -> Vec<PathBuf> {
+    setup.shared.with(|world| world.trashed.clone())
+}
+
+#[test]
+fn deleting_the_last_clip_of_a_file_moves_it_to_the_trash() {
+    let setup = Setup::new();
+    let mut harness = setup.start();
+    tile_menu(&mut harness, "Bruh", DELETE_ITEM);
+    assert!(harness.query_by_label(DELETE_DIALOG).is_some());
+    assert!(
+        harness
+            .query_by_label("Its file “Bruh.wav” is moved to the trash.")
+            .is_some()
+    );
+
+    harness.get_by_label("Cancel").click();
+    harness.run();
+    assert!(harness.query_by_label(DELETE_DIALOG).is_none());
+    assert_eq!(trashed(&setup), Vec::<PathBuf>::new());
+
+    delete_tile(&mut harness, "Bruh");
+
+    let bruh = setup.folder("Memes").join("Bruh.wav");
+    assert_eq!(trashed(&setup), [bruh]);
+    assert!(harness.query_by_label(DELETE_DIALOG).is_none());
+    assert!(harness.query_by_label(&tile("Bruh")).is_none());
+    assert!(harness.query_by_label(&tile("Airhorn")).is_some());
+}
+
+#[test]
+fn deleting_a_files_own_clip_keeps_the_file_for_its_copies() {
+    let setup = Setup::new().with_config(|config| {
+        let airhorn = config.tabs[0].sounds.get_mut("Airhorn.wav");
+        airhorn.expect("configured").clips.push(ClipConfig {
+            id: 1,
+            config: SoundConfig {
+                name: Some("Intro".to_owned()),
+                ..SoundConfig::default()
+            },
+        });
+    });
+    let mut harness = setup.start();
+    tile_menu(&mut harness, "Airhorn", DELETE_ITEM);
+    assert!(
+        harness
+            .query_by_label("The file “Airhorn.wav” and its other clips stay.")
+            .is_some()
+    );
+    harness.get_by_label(DELETE).click();
+    harness.run();
+
+    assert_eq!(trashed(&setup), Vec::<PathBuf>::new());
+    assert!(harness.query_by_label(&tile("Airhorn")).is_none());
+    assert!(harness.query_by_label_contains("Intro\n").is_some());
+    let airhorn = saved_airhorn(&setup);
+    assert!(airhorn.own_clip_deleted);
+    let ids: Vec<u32> = airhorn.clips.iter().map(|clip| clip.id).collect();
+    assert_eq!(ids, [1], "the other clip keeps its id");
+    assert_eq!(airhorn.clips[0].config.name.as_deref(), Some("Intro"));
+}
+
+#[test]
+fn a_file_that_cant_be_trashed_stays_with_its_config() {
+    let setup = Setup::new();
+    setup
+        .shared
+        .with(|world| world.trash_error = Some("no trash on this file system".to_owned()));
+    let mut harness = setup.start();
+    let before = setup.config();
+
+    delete_tile(&mut harness, "Airhorn");
+
+    assert!(
+        harness
+            .query_by_label_contains("no trash on this file system")
+            .is_some()
+    );
+    assert!(harness.query_by_label(&tile("Airhorn")).is_some());
+    assert_eq!(setup.config(), before);
+}
+
+// Auto levels. Airhorn is legacy (volume 0.5, no level); Bruh is leveled (+4.1 dB).
+
+fn setup_with_leveled_bruh() -> Setup {
+    Setup::new().with_config(|config| {
+        config.tabs[0].sounds.insert(
+            "Bruh.wav".to_owned(),
+            SoundConfig {
+                auto_gain_db: Some(4.1),
+                ..SoundConfig::default()
+            },
+        );
+    })
+}
+
+/// The engine answers the measurement of Airhorn (trimmed to 0.1-0.9 s), so it isn't in flight.
+fn deliver_airhorn_level(setup: &Setup, harness: &mut Harness<'_, AppWindows>) {
+    setup.shared.with(|world| {
+        world.engine_events.push(EngineEvent::Level {
+            path: airhorn(setup),
+            clip: 0,
+            trim: Some(Trim {
+                start_ms: 100,
+                end_ms: Some(900),
+            }),
+            gain_db: 4.1,
+        })
+    });
+    harness.run();
+}
+
+fn measure_calls(setup: &Setup, path: &Path) -> usize {
+    (setup.shared.calls().iter())
+        .filter(|call| matches!(call, Call::MeasureLevel { path: p, .. } if p == path))
+        .count()
+}
+
+#[test]
+fn legacy_clips_offer_use_auto_level_in_the_clip_menu() {
+    let setup = setup_with_leveled_bruh();
+    let mut harness = setup.start();
+
+    harness
+        .get_by_label_contains(&tile("Bruh"))
+        .click_secondary();
+    harness.run();
+    assert!(harness.query_by_label("Use auto level").is_none());
+    harness.key_press(egui::Key::Escape);
+    harness.run();
+
+    deliver_airhorn_level(&setup, &mut harness);
+    setup.shared.clear_calls();
+    tile_menu(&mut harness, "Airhorn", "Use auto level");
+    harness.run();
+
+    assert_eq!(saved_airhorn(&setup).volume, 1.0);
+    assert_eq!(measure_calls(&setup, &airhorn(&setup)), 1);
+}
+
+#[test]
+fn legacy_tiles_say_why_in_their_hover_text() {
+    let setup = setup_with_leveled_bruh();
+    let mut harness = setup.start();
+
+    harness.get_by_label_contains(&tile("Airhorn")).hover();
+    harness.run();
+    assert!(
+        harness
+            .query_by_label_contains("Not leveled: volume set by hand before auto leveling")
+            .is_some()
+    );
+    harness.get_by_label_contains(&tile("Bruh")).hover();
+    harness.run();
+    assert!(
+        harness
+            .query_by_label_contains("Auto level: +4.1 dB · Volume: 100 %")
+            .is_some()
+    );
+}
+
+#[test]
+fn the_editor_shows_the_auto_level() {
+    let setup = setup_with_leveled_bruh();
+    let mut harness = setup.start();
+
+    harness
+        .get_by_label_contains(&tile("Bruh"))
+        .click_secondary();
+    harness.run();
+    harness.get_by_label("✏ Edit…").click();
+    harness.run();
+
+    assert!(harness.query_by_label("Auto level: +4.1 dB").is_some());
+    assert!(
+        harness
+            .query_by_role_and_label(Role::Slider, "Volume offset:")
+            .is_some()
+    );
+    assert!(harness.query_by_label("Use auto level").is_none());
+}
+
+#[test]
+fn the_editor_migrates_legacy_clips_on_save() {
+    let setup = setup_with_leveled_bruh();
+    let mut harness = setup.start();
+    deliver_airhorn_level(&setup, &mut harness);
+    open_editor_with_waveform(&setup, &mut harness);
+
+    assert!(
+        harness
+            .query_by_label("Not leveled (would be +4.1 dB)")
+            .is_some()
+    );
+    assert!(
+        harness
+            .query_by_role_and_label(Role::Slider, "Volume:")
+            .is_some()
+    );
+    click_editor_button(&mut harness, "Use auto level");
+    assert!(harness.query_by_label("Use auto level").is_none());
+    assert!(
+        harness
+            .query_by_role_and_label(Role::Slider, "Volume offset:")
+            .is_some()
+    );
+    click_editor_button(&mut harness, "Cancel");
+    assert_eq!(saved_airhorn(&setup).volume, 0.5);
+
+    open_editor_with_waveform(&setup, &mut harness);
+    click_editor_button(&mut harness, "Use auto level");
+    assert!(
+        harness
+            .query_by_label("Auto level: +4.1 dB once saved")
+            .is_some()
+    );
+    harness
+        .get_by_role_and_label(Role::Slider, "Volume offset:")
+        .set_value_accesskit(80.0);
+    harness.run();
+    assert!(
+        harness
+            .query_by_role_and_label(Role::Slider, "Volume offset:")
+            .is_some(),
+        "still an offset"
+    );
+    assert!(harness.query_by_label("Use auto level").is_none());
+    setup.shared.clear_calls();
+    click_editor_button(&mut harness, "Save");
+    assert_eq!(saved_airhorn(&setup).volume, 0.8);
+    assert_eq!(measure_calls(&setup, &airhorn(&setup)), 1);
+
+    harness.get_by_label_contains(&tile("Airhorn")).hover();
+    harness.run();
+    assert!(
+        harness.query_by_label_contains("Not leveled").is_none(),
+        "awaiting its level"
+    );
+    deliver_airhorn_level(&setup, &mut harness);
+    assert_eq!(saved_airhorn(&setup).auto_gain_db, Some(4.1));
+    assert_eq!(saved_airhorn(&setup).volume, 0.8);
+}
+
+// Migrating a whole tab.
+
+const LEVEL_ALL_ITEM: &str = "Use auto level for all marked sounds…";
+const LEVEL_ALL_DIALOG: &str = "Use auto level";
+
+/// Memes: Airhorn (0.5) and Bruh (0.7) are legacy; SFX's Applause is leveled with a volume offset.
+fn setup_with_two_legacy_clips() -> Setup {
+    Setup::new().with_config(|config| {
+        config.tabs[0].sounds.insert(
+            "Bruh.wav".to_owned(),
+            SoundConfig {
+                volume: 0.7,
+                ..SoundConfig::default()
+            },
+        );
+        config.tabs[1].sounds.insert(
+            "Applause.wav".to_owned(),
+            SoundConfig {
+                volume: 0.8,
+                auto_gain_db: Some(2.0),
+                ..SoundConfig::default()
+            },
+        );
+    })
+}
+
+/// The window's title; its "Use auto level" button has the same label, so there may be two.
+fn level_all_open(harness: &Harness<'_, AppWindows>) -> bool {
+    harness.query_all_by_label(LEVEL_ALL_DIALOG).count() > 0
+}
+
+fn open_level_all(harness: &mut Harness<'_, AppWindows>, tab: &str) {
+    harness.get_by_label(tab).click_secondary();
+    harness.run();
+    harness.get_by_label(LEVEL_ALL_ITEM).click();
+    harness.run();
+}
+
+#[test]
+fn levelling_a_tab_asks_first() {
+    let setup = setup_with_two_legacy_clips();
+    let mut harness = setup.start();
+
+    open_level_all(&mut harness, "Memes");
+    assert!(level_all_open(&harness));
+    assert!(
+        harness
+            .query_by_label("Use auto level for 2 sounds in “Memes”?")
+            .is_some()
+    );
+    harness
+        .get_by_role_and_label(Role::Button, "Cancel")
+        .click();
+    harness.run();
+    assert!(!level_all_open(&harness));
+    assert_eq!(saved_airhorn(&setup).volume, 0.5);
+    assert_eq!(setup.config().tabs[0].sounds["Bruh.wav"].volume, 0.7);
+
+    open_level_all(&mut harness, "Memes");
+    harness
+        .get_by_role_and_label(Role::Button, "Use auto level")
+        .click();
+    harness.run();
+
+    assert!(!level_all_open(&harness));
+    let config = setup.config();
+    assert_eq!(config.tabs[0].sounds["Airhorn.wav"].volume, 1.0);
+    assert_eq!(config.tabs[0].sounds["Bruh.wav"].volume, 1.0);
+    assert_eq!(config.tabs[1].sounds["Applause.wav"].volume, 0.8);
+}
+
+#[test]
+fn the_tab_menu_item_is_disabled_without_marked_sounds() {
+    let setup = setup_with_two_legacy_clips();
+    let mut harness = setup.start();
+
+    harness.get_by_label("SFX").click_secondary();
+    harness.run();
+
+    assert!(
+        harness
+            .get_by_label(LEVEL_ALL_ITEM)
+            .accesskit_node()
+            .is_disabled()
+    );
+}
+
+#[test]
+fn removing_the_tab_closes_the_level_all_dialog() {
+    let setup = setup_with_two_legacy_clips();
+    let mut harness = setup.start();
+
+    open_level_all(&mut harness, "Memes");
+    assert!(level_all_open(&harness));
+    // The window covers the tabs: move it away.
+    let (from, to) = (egui::pos2(300.0, 24.0), egui::pos2(300.0, 400.0));
+    harness.hover_at(from);
+    harness.run();
+    harness.drag_at(from);
+    harness.run();
+    harness.hover_at(to);
+    harness.run();
+    harness.drop_at(to);
+    harness.run();
+    harness.get_by_label("SFX").click_secondary();
+    harness.run();
+    harness.get_by_label("Remove tab").click();
+    harness.run();
+
+    assert!(!level_all_open(&harness));
+}
+/// The Memes sounds with content of their own (the fixture's files are all empty, so they would
+/// share their plays).
+fn with_distinct_sounds(setup: Setup) -> Setup {
+    for name in ["Airhorn.wav", "Bruh.wav"] {
+        fs::write(setup.folder("Memes").join(name), name).expect("write");
+    }
+    setup
+}
+
+fn memes_play_count(harness: &Harness<'_, AppWindows>, setup: &Setup, name: &str) -> usize {
+    let clip = ClipId::file(setup.folder("Memes").join(format!("{name}.wav")));
+    harness.state().lock().state().play_count(&clip)
+}
+
+/// This device's play log in the Memes folder.
+fn own_log(setup: &Setup) -> PathBuf {
+    let device = setup.config().device.expect("a device id");
+    setup
+        .folder("Memes")
+        .join(format!(".soundboars-plays-{}.log", device.id))
+}
+
+fn play_lines(name: &str, count: usize) -> String {
+    let record = PlayRecord {
+        at: "2026-12-01T10:00:00Z".parse().expect("timestamp"),
+        hash: FileHash::of(name.as_bytes()),
+        clip: 0,
+    };
+    format_line(&record, name).repeat(count)
+}
+
+#[test]
+fn clicking_a_tile_counts_a_play_in_this_devices_log() {
+    let setup = with_distinct_sounds(Setup::new());
+    let mut harness = setup.start();
+
+    click_tile(&setup, &mut harness, "Airhorn");
+    click_tile(&setup, &mut harness, "Airhorn");
+
+    run_until(&mut harness, "two plays", |harness| {
+        memes_play_count(harness, &setup, "Airhorn") == 2
+    });
+    assert_eq!(memes_play_count(&harness, &setup, "Bruh"), 0);
+    let text = fs::read_to_string(own_log(&setup)).expect("written");
+    assert_eq!(text.lines().count(), 2, "{text}");
+}
+
+#[test]
+fn plays_of_other_devices_count_and_follow_their_log() {
+    let setup = with_distinct_sounds(Setup::new());
+    let theirs = setup.folder("Memes").join(".soundboars-plays-00000001.log");
+    fs::write(&theirs, play_lines("Airhorn.wav", 3)).expect("write");
+    let mut harness = setup.start();
+    run_until(&mut harness, "their plays", |harness| {
+        memes_play_count(harness, &setup, "Airhorn") == 3
+    });
+
+    fs::write(&theirs, play_lines("Airhorn.wav", 4)).expect("write");
+    let event = FolderEvent::Contents(theirs);
+    setup.shared.with(|world| world.folder_events.push(event));
+
+    run_until(&mut harness, "their new play", |harness| {
+        memes_play_count(harness, &setup, "Airhorn") == 4
+    });
+}
+
+#[test]
+fn writing_the_play_log_doesnt_rescan_the_library() {
+    let setup = with_distinct_sounds(Setup::new());
+    let mut harness = setup.start();
+    click_tile(&setup, &mut harness, "Airhorn");
+    run_until(&mut harness, "the play", |harness| {
+        memes_play_count(harness, &setup, "Airhorn") == 1
+    });
+    setup.shared.clear_calls();
+
+    let log = own_log(&setup);
+    setup.shared.with(|world| {
+        world.folder_events.push(FolderEvent::Listing(log.clone()));
+        world.folder_events.push(FolderEvent::Contents(log));
+    });
+    harness.run();
+
+    assert_eq!(setup.shared.calls(), []);
+    assert_eq!(memes_play_count(&harness, &setup, "Airhorn"), 1);
+}
+
+#[test]
+fn previews_dont_count() {
+    let setup = with_distinct_sounds(Setup::new());
+    let mut harness = setup.start();
+    open_editor_with_waveform(&setup, &mut harness);
+    click_editor_button(&mut harness, "▶ Preview");
+    std::thread::sleep(Duration::from_millis(100));
+    harness.run();
+    assert_eq!(memes_play_count(&harness, &setup, "Airhorn"), 0);
+    assert!(setup.config().device.is_some());
+    assert!(!own_log(&setup).exists());
+}
+/// Starts with 3 plays of Airhorn from another device, once they're counted.
+fn start_with_airhorn_played(setup: &Setup) -> Harness<'static, AppWindows> {
+    let theirs = setup.folder("Memes").join(".soundboars-plays-00000001.log");
+    fs::write(theirs, play_lines("Airhorn.wav", 3)).expect("write");
+    let mut harness = setup.start();
+    run_until(&mut harness, "their plays", |harness| {
+        memes_play_count(harness, setup, "Airhorn") == 3
+    });
+    harness
+}
+
+#[test]
+fn play_counts_are_hidden_by_default() {
+    let setup = with_distinct_sounds(Setup::new());
+    let harness = start_with_airhorn_played(&setup);
+    assert!(harness.query_by_label(&tile("Airhorn")).is_some());
+}
+
+#[test]
+fn the_settings_show_play_counts_on_tiles() {
+    let setup = with_distinct_sounds(Setup::new());
+    let mut harness = start_with_airhorn_played(&setup);
+
+    harness.get_by_label("⚙ Settings").click();
+    harness.run();
+    harness.get_by_label("Show play counts").click();
+    harness.run();
+
+    assert!(harness.query_by_label("Airhorn\nWAV · ▶ 3").is_some());
+    assert!(
+        harness.query_by_label(&tile("Bruh")).is_some(),
+        "never played"
+    );
+    assert!(setup.config().settings.show_play_counts);
+}
+
+#[test]
+fn the_list_shows_play_counts_too() {
+    let setup = with_distinct_sounds(Setup::new()).with_config(|config| {
+        config.settings.show_play_counts = true;
+        config.settings.board_display = BoardDisplay::List;
+    });
+    let harness = start_with_airhorn_played(&setup);
+    assert!(harness.query_by_label("Airhorn\nWAV · ▶ 3").is_some());
 }

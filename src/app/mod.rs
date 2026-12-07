@@ -7,9 +7,12 @@ mod categories;
 mod category_dialog;
 mod clips;
 mod colors;
+mod delete;
 mod hotkeys;
+mod level;
 mod midi;
 mod order;
+mod plays;
 mod recording;
 mod rename;
 mod services;
@@ -30,19 +33,26 @@ use crate::audio::decode::probe_duration;
 use crate::audio::{EngineEvent, Retrigger, Waveform};
 use crate::color::TileColor;
 use crate::config::{
-    BoardDisplay, BoardLayout, ConfigStore, Injection, SavedTarget, Settings, TabConfig, Theme,
+    BoardDisplay, BoardLayout, BoardOrder, ConfigStore, Injection, SavedTarget, Settings, Theme,
+    is_folder_file,
 };
 use crate::hotkeys::{BackendKind, Hotkey};
 use crate::import::{BrowserCookies, DownloadEvent, Downloader};
 use crate::library::durations::DurationProbe;
+use crate::library::trash::Trash;
 use crate::library::watch::{FolderEvent, FolderWatcher};
 use crate::midi::{HOTPLUG_POLL, MidiEvent, MidiInput, MidiService, MidiTrigger};
+use crate::plays::device;
+use crate::plays::format::{is_log_file, is_plays_file, log_file_name};
+use crate::plays::log::{PlayEvent, PlayLog};
 use crate::record::{RecordEvent, Recorder};
 
 pub use categories::{Group, Pane};
 pub use category_dialog::{CategoryDialog, CategoryDialogAction};
 pub use clips::ClipId;
+pub use delete::{DeleteAction, DeleteDialog};
 pub use hotkeys::STOP_ALL_ID;
+pub use level::{LevelAllAction, LevelAllDialog};
 pub use midi::{LearnTarget, MidiAction, MidiState};
 pub use recording::{RecordAction, RecordDialog, RecordStatus, record_sources};
 pub use rename::{Rename, RenameAction};
@@ -94,8 +104,14 @@ pub enum Action {
     /// Adds a clip of the same file, copying this one's name, volume and trim (not its
     /// triggers), and opens it in the "Edit sound" window to rename and trim it.
     DuplicateClip(ClipId),
-    /// Removes one of the more clips of a file (not the file's own).
+    /// Resets a legacy clip's volume to 100 % so it's leveled automatically.
+    UseAutoLevel(ClipId),
+    /// Opens the "Use auto level" window for this tab.
+    AskLevelAll(usize),
+    LevelAll(LevelAllAction),
+    /// Opens the "Delete sound" window for this clip.
     DeleteClip(ClipId),
+    Delete(DeleteAction),
     /// Colors the clip's tile; `None` is the theme's default.
     SetColor(ClipId, Option<TileColor>),
     /// Moves the dragged tile right before (or `after`) the `target` tile of the same tab.
@@ -104,8 +120,6 @@ pub enum Action {
         target: ClipId,
         after: bool,
     },
-    /// Sorts the selected tab's tiles by name again, forgetting their dragged order.
-    SortByName,
     /// Puts the clip into a category of its tab, or none.
     SetCategory(ClipId, Option<String>),
     /// Opens the "New category" window for the clip's tab (else the selected one); the clip, if
@@ -150,6 +164,8 @@ pub enum Setting {
     CookiesFromBrowser(Option<BrowserCookies>),
     BoardLayout(BoardLayout),
     BoardDisplay(BoardDisplay),
+    BoardOrder(BoardOrder),
+    ShowPlayCounts(bool),
 }
 
 impl Setting {
@@ -165,6 +181,8 @@ impl Setting {
             Self::CookiesFromBrowser(cookies) => settings.cookies_from_browser = cookies,
             Self::BoardLayout(layout) => settings.board_layout = layout,
             Self::BoardDisplay(display) => settings.board_display = display,
+            Self::BoardOrder(order) => settings.board_order = order,
+            Self::ShowPlayCounts(show) => settings.show_play_counts = show,
         }
     }
 
@@ -180,7 +198,9 @@ impl Setting {
             | Self::StopAllHotkey(_)
             | Self::CookiesFromBrowser(_)
             | Self::BoardLayout(_)
-            | Self::BoardDisplay(_) => {}
+            | Self::BoardDisplay(_)
+            | Self::BoardOrder(_)
+            | Self::ShowPlayCounts(_) => {}
         }
     }
 }
@@ -196,6 +216,7 @@ pub struct Services {
     pub midi: Box<dyn MidiInput>,
     pub downloader: Box<dyn Downloader>,
     pub recorder: Box<dyn Recorder>,
+    pub trash: Box<dyn Trash>,
 }
 
 pub struct App {
@@ -211,8 +232,13 @@ pub struct App {
     store: ConfigStore,
     downloader: Box<dyn Downloader>,
     recorder: Box<dyn Recorder>,
+    trash: Box<dyn Trash>,
     /// Measures the sounds for their tiles; `None` if its thread couldn't start.
     durations: Option<DurationProbe>,
+    /// Counts plays; `None` if its thread couldn't start.
+    plays: Option<PlayLog>,
+    /// The file name of this device's play logs.
+    own_log: String,
     /// The config changed and hasn't been saved yet.
     unsaved: bool,
     applied_theme: Option<Theme>,
@@ -225,12 +251,16 @@ impl App {
     /// something new to show.
     pub fn new(services: Services, ctx: &egui::Context) -> Self {
         ui::style::apply(ctx);
-        let (config, config_error) = services.config.load();
+        let mut store = services.config;
+        let (config, config_errors) = store.load();
+        // Sounds' settings that aren't in their folder's file yet (e.g. from an older version).
+        let mut unsaved = store.has_unsynced(&config);
         let mut state = AppState::new(config);
+        let host = device::hostname();
+        unsaved |= device::ensure(&mut state.config.device, &host, device::random_bytes);
+        let device_id = (state.config.device.as_ref()).map_or_else(String::new, |d| d.id.clone());
         state.url_import_unavailable = services.downloader.unavailable();
-        state
-            .errors
-            .extend(config_error.map(|error| error.to_string()));
+        (state.errors).extend(config_errors.iter().map(ToString::to_string));
         let audio = match services.audio {
             Ok(audio) => Some(audio),
             Err(error) => {
@@ -245,7 +275,9 @@ impl App {
         let wake = move || ctx.request_repaint();
         let (trigger_tx, trigger_rx) = mpsc::channel();
         let player = audio.as_ref().map(|audio| audio.player());
-        let triggers = Dispatcher::start(trigger_rx, player, wake.clone())
+        let plays = start_play_log(device_id.clone(), wake.clone());
+        let logger = plays.as_ref().map(PlayLog::logger);
+        let triggers = Dispatcher::start(trigger_rx, player, logger, wake.clone())
             .inspect_err(|error| {
                 state
                     .errors
@@ -261,11 +293,14 @@ impl App {
             midi: start_midi(services.midi, trigger_tx, wake),
             triggers,
             picked_folders: mpsc::channel(),
-            store: services.config,
+            store,
             downloader: services.downloader,
             recorder: services.recorder,
+            trash: services.trash,
             durations: start_duration_probe(),
-            unsaved: false,
+            plays,
+            own_log: log_file_name(&device_id),
+            unsaved,
             applied_theme: None,
             hotkeys,
         };
@@ -318,6 +353,10 @@ impl App {
         for event in self.recorder.poll() {
             self.record_event(event);
         }
+        let play_events = self.plays.as_ref().map(PlayLog::poll);
+        for event in play_events.into_iter().flatten() {
+            self.play_event(event);
+        }
         let measured = self.durations.as_ref().map(DurationProbe::poll);
         for (path, duration) in measured.into_iter().flatten() {
             match duration {
@@ -359,14 +398,19 @@ impl App {
             Action::RenameSound(clip) => self.rename_sound(&clip),
             Action::Rename(action) => self.rename_action(action),
             Action::DuplicateClip(clip) => self.duplicate_clip(&clip),
-            Action::DeleteClip(clip) => self.delete_clip(&clip),
+            Action::UseAutoLevel(clip) => self.unsaved |= self.state.use_auto_level(&clip),
+            Action::AskLevelAll(tab) => self.state.level_all = Some(LevelAllDialog { tab }),
+            Action::LevelAll(LevelAllAction::Confirm) => self.level_all_confirmed(),
+            Action::LevelAll(LevelAllAction::Close) => self.state.level_all = None,
+            Action::DeleteClip(clip) => self.state.delete = Some(DeleteDialog { clip }),
+            Action::Delete(DeleteAction::Confirm) => self.delete_confirmed(),
+            Action::Delete(DeleteAction::Close) => self.state.delete = None,
             Action::SetColor(clip, color) => self.unsaved |= self.state.set_color(&clip, color),
             Action::MoveClip {
                 dragged,
                 target,
                 after,
             } => self.unsaved |= self.state.move_clip(&dragged, &target, after),
-            Action::SortByName => self.unsaved |= self.state.sort_by_name(),
             Action::SetCategory(clip, category) => {
                 self.unsaved |= self.state.set_category(&clip, category.as_deref());
             }
@@ -404,6 +448,18 @@ impl App {
         }
         self.sync_hotkeys();
         self.sync_triggers();
+        self.request_levels();
+    }
+
+    /// Asks the audio engine to measure the clips whose auto level isn't known (see
+    /// [`AppState::level_requests`]).
+    fn request_levels(&mut self) {
+        if self.audio.is_none() {
+            return;
+        }
+        for (clip, trim) in self.state.level_requests() {
+            self.with_audio(|audio| audio.measure_level(&clip.path, clip.clip, trim));
+        }
     }
 
     /// Tells the `triggers` thread what hotkeys and MIDI triggers do now. Cheap enough to do after
@@ -433,8 +489,12 @@ impl App {
 
     fn save(&mut self) {
         self.unsaved = false;
-        if let Err(error) = self.store.save(&self.state.config) {
-            self.show_error(error.to_string());
+        for error in self.store.save(&self.state.config) {
+            // A folder that can't be written fails on every save.
+            let message = error.to_string();
+            if !self.state.errors.contains(&message) {
+                self.show_error(message);
+            }
         }
     }
 
@@ -451,6 +511,19 @@ impl App {
                 self.show_error(format!("Could not play {}: {error}", path.display()));
             }
             EngineEvent::Started(_) | EngineEvent::Finished { .. } => {}
+            EngineEvent::Level {
+                path,
+                clip,
+                trim,
+                gain_db,
+            } => {
+                let clip = ClipId::new(path, clip);
+                self.unsaved |= self.state.level_measured(&clip, trim, gain_db);
+            }
+            EngineEvent::LevelFailed { path, clip, trim } => {
+                self.state
+                    .level_measure_failed(&ClipId::new(path, clip), trim);
+            }
             EngineEvent::Waveform { path, waveform } => self.waveform_loaded(&path, waveform),
         }
     }
@@ -543,7 +616,7 @@ impl App {
             return;
         };
         self.close_editor();
-        let mut editor = SoundEditor::open(clip, &saved);
+        let mut editor = SoundEditor::open(clip, &saved, self.state.default_name(clip));
         match &self.audio {
             Some(audio) => audio.load_waveform(path),
             None => editor.waveform_loaded(Err("no audio".to_owned())),
@@ -554,7 +627,10 @@ impl App {
     /// Opens the "Rename sound" window, replacing one open for another clip.
     fn rename_sound(&mut self, clip: &ClipId) {
         match self.state.sound_config(clip) {
-            Some(saved) => self.state.rename = Some(Rename::open(clip, &saved)),
+            Some(saved) => {
+                let default_name = self.state.default_name(clip);
+                self.state.rename = Some(Rename::open(clip, &saved, default_name));
+            }
             None => self.show_error(format!("{} is not in any tab", clip.path.display())),
         }
     }
@@ -619,32 +695,67 @@ impl App {
         }
     }
 
-    /// Removes the clip, closing the editor and the rename window if they're open on it.
-    fn delete_clip(&mut self, clip: &ClipId) {
-        if !self.state.delete_clip(clip) {
+    /// Resets every legacy clip of the tab the "Use auto level" window asked about.
+    fn level_all_confirmed(&mut self) {
+        let Some(LevelAllDialog { tab }) = self.state.level_all.take() else {
+            return;
+        };
+        self.unsaved |= self.state.use_auto_level_for_tab(tab);
+    }
+
+    /// Deletes the clip the "Delete sound" window asked about: only the clip if its file has
+    /// more, else the file (to the trash) with it.
+    fn delete_confirmed(&mut self) {
+        let Some(DeleteDialog { clip }) = self.state.delete.take() else {
+            return;
+        };
+        if self.state.deletes_file(&clip) {
+            self.delete_file(&clip.path);
+        } else {
+            let gone = self.state.delete_clip(&clip);
+            self.unsaved |= !gone.is_empty();
+            self.close_windows_on(|open| gone.contains(open));
+        }
+    }
+
+    /// Moves the file to the trash and forgets its clips.
+    fn delete_file(&mut self, path: &Path) {
+        if self.state.library.find(path).is_none() {
+            return; // Already gone.
+        }
+        if let Err(error) = self.trash.trash(path) {
+            self.show_error(format!(
+                "Could not move {} to the trash: {error}",
+                path.display()
+            ));
             return;
         }
-        self.unsaved = true;
-        if (self.state.rename.as_ref()).is_some_and(|rename| rename.clip == *clip) {
+        self.unsaved |= self.state.forget_file(path);
+        self.close_windows_on(|open| open.path == path);
+        // Don't wait for the folder watcher.
+        self.state.library.changed(path);
+        self.library_changed();
+    }
+
+    /// Closes the editor and the rename window if they're open on a clip that `gone` matches.
+    fn close_windows_on(&mut self, gone: impl Fn(&ClipId) -> bool) {
+        if (self.state.rename.as_ref()).is_some_and(|rename| gone(&rename.clip)) {
             self.state.rename = None;
         }
-        if self
-            .state
-            .editor
-            .as_ref()
-            .is_some_and(|editor| editor.clip == *clip)
-        {
+        if (self.state.editor.as_ref()).is_some_and(|editor| gone(&editor.clip)) {
             self.close_editor();
         }
     }
 
     fn editor_action(&mut self, action: EditorAction) {
+        let measured_gain_db =
+            (self.state.editor.as_ref()).and_then(|editor| self.state.measured_level(&editor.clip));
         let Some(editor) = &mut self.state.editor else {
             return;
         };
         match action {
             EditorAction::Preview => {
-                let request = editor.preview_request();
+                let request = editor.preview_request(measured_gain_db);
                 self.with_audio(|audio| audio.play(request));
             }
             EditorAction::StopPreview => self.with_audio(|audio| audio.stop_preview()),
@@ -695,6 +806,9 @@ impl App {
         if let Some(config) = self.state.sound_config_mut(&editor.clip) {
             editor.apply_to(config);
             self.unsaved = true;
+            if editor.use_auto_level && config.auto_gain_db.is_none() {
+                self.state.await_level(&editor.clip);
+            }
         }
         if let Some(editor) = &mut self.state.editor {
             // Saved, so the duplicate stays.
@@ -765,6 +879,14 @@ impl App {
     }
 
     fn folder_event(&mut self, event: FolderEvent) {
+        if is_folder_file(event.path()) {
+            self.folder_file_changed(event.path());
+            return;
+        }
+        if is_plays_file(event.path()) {
+            self.play_log_changed(event.path());
+            return;
+        }
         match event {
             FolderEvent::Listing(path) => {
                 self.state.library.changed(&path);
@@ -776,14 +898,63 @@ impl App {
                     durations.forget(&path);
                 }
                 self.with_audio(|audio| audio.invalidate(&path));
+                self.state.forget_levels(&path);
                 self.library_changed();
             }
         }
     }
 
+    /// Takes over a tab's folder file when someone else (e.g. a sync tool) changed it.
+    fn folder_file_changed(&mut self, path: &Path) {
+        let Some(dir) = path.parent() else {
+            return;
+        };
+        let Some(tab) = self.state.tab_index(dir) else {
+            return;
+        };
+        match self.store.reload_folder(dir) {
+            Ok(Some(folder)) => {
+                tracing::info!("{} changed, reloading it", path.display());
+                folder.apply_to(&mut self.state.config.tabs[tab]);
+                self.sync_hotkeys();
+                self.sync_triggers();
+                self.request_levels();
+            }
+            Ok(None) => {}
+            Err(error) => self.show_error(error.to_string()),
+        }
+    }
+
     fn play(&mut self, clip: &ClipId) {
-        if let Some(request) = self.state.play_request(clip) {
-            self.with_audio(|audio| audio.play(request));
+        let Some(request) = self.state.play_request(clip) else {
+            return;
+        };
+        let Some(audio) = &self.audio else {
+            return;
+        };
+        audio.play(request);
+        if let Some(plays) = &self.plays {
+            plays.logger().played(&clip.path, clip.clip);
+        }
+    }
+
+    fn play_event(&mut self, event: PlayEvent) {
+        match event {
+            PlayEvent::Hashed { path, hash } => self.state.plays.set_hash(path, hash),
+            PlayEvent::Logged { log, record } => self.state.plays.add(log, record),
+            PlayEvent::Loaded { log, records } => self.state.plays.replace_log(log, records),
+            PlayEvent::Failed(message) => self.show_error(message),
+        }
+    }
+
+    /// Another device's play log changed (e.g. synced); ours is known already.
+    fn play_log_changed(&mut self, path: &Path) {
+        let ours = path.file_name().is_some_and(|name| *name == *self.own_log);
+        if ours || !is_log_file(path) {
+            return;
+        }
+        if let Some(plays) = &self.plays {
+            plays.reload(path);
         }
     }
 
@@ -850,7 +1021,11 @@ impl App {
         self.watch(&dir);
         self.state.library.add(dir.clone());
         self.library_changed();
-        self.state.config.tabs.push(TabConfig::for_folder(dir));
+        let (tab, error) = self.store.load_tab(dir);
+        if let Some(error) = error {
+            self.show_error(error.to_string());
+        }
+        self.state.config.tabs.push(tab);
         self.state.select_tab(self.state.config.tabs.len() - 1);
         self.unsaved = true;
     }
@@ -863,6 +1038,7 @@ impl App {
         self.state.library.remove(tab);
         // It names its tab by index.
         self.state.category_dialog = None;
+        self.state.level_all = None;
         self.record_tab_removed(tab);
         self.watcher.unwatch(&removed.path);
         self.library_changed();
@@ -899,13 +1075,17 @@ impl App {
         }
     }
 
-    /// Follows a change of the library's sounds: measures the new ones and keeps exactly the
-    /// listed ones decoded, so they play right away.
+    /// Follows a change of the library's sounds: measures the new ones (lengths and auto
+    /// levels) and keeps exactly the listed ones decoded, so they play right away.
     fn library_changed(&mut self) {
         self.measure_sounds();
         let sounds = self.state.library.folders().iter().flat_map(|f| &f.sounds);
-        let paths = sounds.map(|sound| sound.path.clone()).collect();
+        let paths: Vec<PathBuf> = sounds.map(|sound| sound.path.clone()).collect();
+        if let Some(plays) = &self.plays {
+            plays.hash_sounds(paths.clone());
+        }
         self.with_audio(|audio| audio.preload(paths));
+        self.request_levels();
     }
 
     /// Starts measuring the sounds whose length isn't known yet (each sound only once).
@@ -919,7 +1099,11 @@ impl App {
         }
     }
 
+    /// Watches the tab folder `dir` and reads its play logs.
     fn watch(&mut self, dir: &Path) {
+        if let Some(plays) = &self.plays {
+            plays.load(dir);
+        }
         if let Err(error) = self.watcher.watch(dir) {
             // The tab shows why the folder can't be read; a missing folder is the usual reason.
             tracing::warn!("could not watch {}: {error}", dir.display());
@@ -981,6 +1165,12 @@ fn start_midi(
     };
     MidiService::start(input, HOTPLUG_POLL, wake, on_trigger)
         .inspect_err(|error| tracing::error!("could not start MIDI: {error}"))
+        .ok()
+}
+
+fn start_play_log(device_id: String, wake: impl Fn() + Send + 'static) -> Option<PlayLog> {
+    PlayLog::start(device_id, wake)
+        .inspect_err(|error| tracing::error!("could not start counting plays: {error}"))
         .ok()
 }
 

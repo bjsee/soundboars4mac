@@ -2,6 +2,7 @@
 //! (not in subfolders; a tab is one folder). [`watch`] reports changes to those folders.
 
 pub mod durations;
+pub mod trash;
 pub mod watch;
 
 use std::fs;

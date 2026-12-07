@@ -13,6 +13,7 @@ use eframe::egui::{
 use super::{clip_menu, tile_color};
 use crate::app::{Action, AppState, ClipId};
 use crate::color::TileColor;
+use crate::config::{BoardOrder, LevelState};
 
 pub const ROUNDING: f32 = 6.0;
 /// The progress bar's height and its distance from the clip's edges.
@@ -23,6 +24,8 @@ const BAR_INSET: f32 = 3.0;
 pub struct Content {
     pub name: String,
     pub length: String,
+    /// The play count while play counts are shown (empty if never played), else `None`.
+    pub plays: Option<String>,
     pub triggers: String,
     pub progress: Option<f32>,
 }
@@ -82,7 +85,9 @@ pub fn show(
         let content = Content {
             name,
             length: state.length_label(clip),
-            triggers: state.trigger_label(clip),
+            plays: (state.config.settings.show_play_counts)
+                .then(|| state.play_label(clip).unwrap_or_default()),
+            triggers: footer_triggers(state, clip),
             progress,
         };
         let look = Look::new(ui, state.tile_color(clip), &response, progress.is_some());
@@ -101,8 +106,26 @@ pub fn show(
             actions.push(Action::Play(clip.clone()));
         }
         response.context_menu(|ui| clip_menu::show(ui, state, clip, actions));
-        response.on_hover_text(format!("{}\n{}", content.name, clip.path.display()));
+        let mut hover = format!("{}\n{}", content.name, clip.path.display());
+        if let Some(level) = state.level_hover(clip) {
+            hover = format!("{hover}\n{level}");
+        }
+        response.on_hover_text(hover);
     });
+}
+
+/// Marks clips whose volume was set by hand before auto leveling.
+const NOT_LEVELED_MARKER: &str = "⚠";
+
+/// The triggers for the footer, led by [`NOT_LEVELED_MARKER`] on legacy clips.
+fn footer_triggers(state: &AppState, clip: &ClipId) -> String {
+    let triggers = state.trigger_label(clip);
+    if state.level_state(clip) != LevelState::Legacy {
+        return triggers;
+    }
+    format!("{NOT_LEVELED_MARKER} {triggers}")
+        .trim_end()
+        .to_owned()
 }
 
 /// The colors of a clip in its current state.
@@ -244,11 +267,13 @@ impl Drag<'_> {
             if self.placement.joins_groups && state.group_of(&dragged) != group {
                 actions.push(Action::SetCategory((*dragged).clone(), group.category()));
             }
-            actions.push(Action::MoveClip {
-                dragged: (*dragged).clone(),
-                target: self.clip.clone(),
-                after,
-            });
+            if state.config.settings.board_order == BoardOrder::Manual {
+                actions.push(Action::MoveClip {
+                    dragged: (*dragged).clone(),
+                    target: self.clip.clone(),
+                    after,
+                });
+            }
         }
     }
 

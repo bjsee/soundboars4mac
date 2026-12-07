@@ -11,6 +11,7 @@ use std::thread;
 
 use crate::audio::PlayRequest;
 use crate::midi::{MidiBinding, MidiTrigger};
+use crate::plays::log::PlayLogger;
 
 use super::AppState;
 use super::hotkeys::{self, Target};
@@ -121,10 +122,12 @@ pub struct Dispatcher {
 
 impl Dispatcher {
     /// Handles what arrives on `triggers` with `player` (`None` without audio: triggers do
-    /// nothing). `wake` is called after every trigger that did something, so the UI shows it.
+    /// nothing) and counts their plays with `logger`. `wake` is called after every trigger that
+    /// did something, so the UI shows it.
     pub fn start(
         triggers: mpsc::Receiver<Trigger>,
         player: Option<Box<dyn Player>>,
+        logger: Option<PlayLogger>,
         wake: impl Fn() + Send + 'static,
     ) -> io::Result<Self> {
         let table = Arc::<RwLock<TriggerTable>>::default();
@@ -137,7 +140,7 @@ impl Dispatcher {
                     let table = shared.read().unwrap_or_else(PoisonError::into_inner);
                     let resolution = table.resolve(&trigger);
                     drop(table);
-                    if handle(resolution, player.as_deref(), &learned_tx) {
+                    if handle(resolution, player.as_deref(), logger.as_ref(), &learned_tx) {
                         wake();
                     }
                 }
@@ -160,12 +163,18 @@ impl Dispatcher {
 fn handle(
     resolution: Resolution,
     player: Option<&dyn Player>,
+    logger: Option<&PlayLogger>,
     learned: &mpsc::Sender<MidiTrigger>,
 ) -> bool {
     match resolution {
         Resolution::Run(commands) => {
             if let Some(player) = player {
-                commands.iter().for_each(|command| command.run(player));
+                for command in &commands {
+                    command.run(player);
+                    if let (Command::Play(request), Some(logger)) = (command, logger) {
+                        logger.played(&request.path, request.clip);
+                    }
+                }
             }
             !commands.is_empty()
         }
@@ -185,6 +194,7 @@ mod tests {
     use crate::audio::{Destination, Trim};
     use crate::config::{ClipConfig, Config, SoundConfig, TabConfig};
     use crate::midi::MidiControl;
+    use crate::plays::log::{PlayEvent, PlayLog};
 
     const MPD: &str = "MPD218:MPD218 MIDI 1";
 
@@ -439,10 +449,11 @@ mod tests {
         let (triggers, received) = mpsc::channel();
         let wakes = Arc::new(Mutex::new(0));
         let woken = Arc::clone(&wakes);
-        let dispatcher = Dispatcher::start(received, Some(Box::new(player.clone())), move || {
-            *woken.lock().unwrap_or_else(PoisonError::into_inner) += 1
-        })
-        .expect("thread starts");
+        let dispatcher =
+            Dispatcher::start(received, Some(Box::new(player.clone())), None, move || {
+                *woken.lock().unwrap_or_else(PoisonError::into_inner) += 1
+            })
+            .expect("thread starts");
         dispatcher.set_table(f.state.trigger_table());
 
         triggers
@@ -465,5 +476,55 @@ mod tests {
         });
         assert_eq!(got.len(), 1);
         assert_eq!(player.commands(), [airhorn(&f)], "learning doesn't stop");
+    }
+
+    #[test]
+    fn plays_by_triggers_are_logged() {
+        let f = fixture();
+        let log = PlayLog::start("3f9a1c7e".to_owned(), || {}).expect("starts");
+        let (triggers, received) = mpsc::channel();
+        let dispatcher = Dispatcher::start(
+            received,
+            Some(Box::new(FakePlayer::default())),
+            Some(log.logger()),
+            || {},
+        )
+        .expect("thread starts");
+        dispatcher.set_table(f.state.trigger_table());
+
+        let press = Trigger::Hotkey("play-airhorn".to_owned());
+        triggers.send(press).expect("running");
+        triggers
+            .send(Trigger::Hotkey("stop-all".to_owned()))
+            .expect("running");
+
+        let mut events = Vec::new();
+        wait_for(|| {
+            events.extend(log.poll());
+            !events.is_empty()
+        });
+        thread::sleep(Duration::from_millis(50));
+        events.extend(log.poll());
+        let [PlayEvent::Logged { log: file, record }] = &events[..] else {
+            panic!("{events:?}");
+        };
+        assert_eq!(file, &f.dir.path().join(".soundboars-plays-3f9a1c7e.log"));
+        assert_eq!(record.clip, 0);
+    }
+
+    #[test]
+    fn without_audio_triggers_log_nothing() {
+        let f = fixture();
+        let log = PlayLog::start("3f9a1c7e".to_owned(), || {}).expect("starts");
+        let (triggers, received) = mpsc::channel();
+        let dispatcher =
+            Dispatcher::start(received, None, Some(log.logger()), || {}).expect("thread starts");
+        dispatcher.set_table(f.state.trigger_table());
+        triggers
+            .send(Trigger::Hotkey("play-airhorn".to_owned()))
+            .expect("running");
+        drop(triggers);
+        thread::sleep(Duration::from_millis(100));
+        assert_eq!(log.poll(), []);
     }
 }

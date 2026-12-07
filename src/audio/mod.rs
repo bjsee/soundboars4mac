@@ -9,6 +9,7 @@ mod event;
 mod format;
 #[cfg(target_os = "linux")]
 pub mod graph;
+pub mod level;
 #[cfg(target_os = "linux")]
 pub mod link_plan;
 pub mod loader;

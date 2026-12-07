@@ -14,11 +14,14 @@ playing everything locally on your normal output.
 
 ## Features
 
-- Folders as tabs: add a folder and its sounds show up as tiles; changes on disk appear live.
+- Folders as tabs: add a folder and its sounds show up as tiles; changes on disk appear live. The
+  sounds' settings are saved in the folder, so they sync with it.
 - Sounds go into calls through a virtual device that also carries your real microphone. On Linux
-  it is "SoundBoars Microphone", created while SoundBoars runs; on macOS it is BlackHole (or another
-  loopback driver), with the default microphone mixed in while it is the target.
-- Alternatively, pick any output device in the "Inject into" picker. Local playback still goes to
+  it is "SoundBoars Microphone", created while SoundBoars runs (your real microphone is only opened
+  while an app records it); on macOS it is BlackHole (or another loopback driver), with the default
+  microphone mixed in while it is the target.
+- Alternatively, pick any output device in the "Inject into" picker (on Linux: one app's recording
+  stream, which is remembered and relinked when the app restarts). Local playback still goes to
   your default output; selecting the default output itself doesn't double the sound.
 - Separate volumes for the call and local playback; local playback can be turned off.
 - Non-destructive trimming with a waveform editor, per-sound volume, preview.
@@ -29,6 +32,8 @@ playing everything locally on your normal output.
   and category.
 - Duplicate a sound to use different parts of one file as separate clips, each with its own
   name, trim, volume, color, hotkey and MIDI binding.
+- Delete sounds from the board: a clip of a file with more clips only goes from the board; the
+  last one moves the file to the trash (after asking).
 - Global hotkeys (XDG GlobalShortcuts portal or X11 on Linux, Carbon hot keys on macOS) and MIDI
   controllers (learn mode, hotplug). Both work while the window is hidden or on another workspace.
 - "Stop all" button, hotkey and MIDI binding.
@@ -91,9 +96,13 @@ scripts/macos-bundle.sh
 open target/SoundBoars.app
 ```
 
-The config lives in `~/.config/soundboars/config.toml` on Linux and in
-`~/Library/Application Support/me.maxjoehnk.soundboars/config.toml` on macOS
-(`$SOUNDBOARS_CONFIG` overrides it). Logs go to stderr; `RUST_LOG=debug` shows more.
+The settings and the list of tabs live in `~/.config/soundboars/config.toml` on Linux and in
+`~/Library/Application Support/me.maxjoehnk.soundboars/config.toml` on macOS (`$SOUNDBOARS_CONFIG`
+overrides it). Everything about a tab's sounds (names, colors, trims, volumes, categories, order,
+hotkeys and MIDI bindings) lives in a hidden `.soundboars.toml` in its folder, so syncing the folder
+between devices (Syncthing, Nextcloud, …) brings the settings along; changes arriving while
+SoundBoars runs are picked up. If two devices change the same folder at the same time, the sync tool
+decides which version wins. Logs go to stderr; `RUST_LOG=debug` shows more.
 
 ## Age-restricted videos
 
@@ -137,8 +146,9 @@ hl.bind("CTRL + F12", hl.dsp.global("me.maxjoehnk.soundboars:stop-all"))
 
 Older hyprlang configs: `bind = CTRL, F13, global, me.maxjoehnk.soundboars:play-airhorn`.
 
-Dialogs open as their own windows. Settings, Rename sound, New/Rename category, Add sound from URL
-and Record sound have a fixed size, which Hyprland floats on its own. "Edit sound" can be resized; to float it as well:
+Dialogs open as their own windows. Settings, Rename sound, New/Rename category, Add sound from
+URL, Record sound and Delete sound have a fixed size, which Hyprland floats on its own. "Edit
+sound" can be resized; to float it as well:
 
 ```lua
 hl.window_rule({

@@ -6,8 +6,10 @@ mod category_dialog;
 mod category_pane;
 mod clip_menu;
 mod clip_widget;
+mod delete;
 mod dialog;
 mod hotkey_section;
+mod level_all;
 mod midi_section;
 mod record;
 mod rename;
@@ -38,6 +40,8 @@ pub enum View {
     Rename,
     Category,
     Record,
+    Delete,
+    LevelAll,
 }
 
 /// Draws the window `view` (a closed dialog draws nothing).
@@ -51,6 +55,8 @@ pub fn draw(ui: &mut egui::Ui, state: &AppState, view: View) -> Vec<Action> {
         View::Rename => rename::body(ui, state, &mut actions),
         View::Category => category_dialog::body(ui, state, &mut actions),
         View::Record => record::body(ui, state, &mut actions),
+        View::Delete => delete::body(ui, state, &mut actions),
+        View::LevelAll => level_all::body(ui, state, &mut actions),
     }
     actions
 }
@@ -64,6 +70,8 @@ pub fn dialogs(state: &AppState) -> Vec<Dialog> {
         rename::dialog(state),
         category_dialog::dialog(state),
         record::dialog(state),
+        delete::dialog(state),
+        level_all::dialog(state),
     ]
     .into_iter()
     .flatten()

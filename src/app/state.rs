@@ -12,7 +12,10 @@ use crate::library::Library;
 use super::categories::Pane;
 use super::category_dialog::CategoryDialog;
 use super::clips::{ClipId, default_name, file_stem};
+use super::delete::DeleteDialog;
+use super::level::{LevelAllDialog, Levels};
 use super::midi::MidiState;
+use super::plays::Plays;
 use super::recording::RecordDialog;
 use super::rename::Rename;
 use super::sound_editor::SoundEditor;
@@ -42,6 +45,8 @@ pub struct AppState {
     pub rename: Option<Rename>,
     /// The "New category"/"Rename category" window, while open.
     pub category_dialog: Option<CategoryDialog>,
+    /// The "Use auto level" window for a tab, while open.
+    pub level_all: Option<LevelAllDialog>,
     /// What the two-pane layout shows, per tab folder (see [`Self::pane`]).
     pub panes: HashMap<PathBuf, Pane>,
     /// What the running hotkey backend can do.
@@ -55,10 +60,16 @@ pub struct AppState {
     pub url_import: Option<UrlImport>,
     /// Why sounds can't be added from URLs (e.g. yt-dlp isn't installed).
     pub url_import_unavailable: Option<String>,
+    /// The "Delete sound" window, while open.
+    pub delete: Option<DeleteDialog>,
     /// The "Record sound" window, while open.
     pub record: Option<RecordDialog>,
     /// The input devices one can record from.
     pub input_devices: Vec<Source>,
+    /// The clips' auto level measurements (see [`Self::level_requests`]).
+    pub(super) levels: Levels,
+    /// How often clips were played.
+    pub plays: Plays,
 }
 
 impl AppState {
@@ -78,6 +89,7 @@ impl AppState {
             editor: None,
             rename: None,
             category_dialog: None,
+            level_all: None,
             panes: HashMap::new(),
             hotkey_capabilities: Capabilities::default(),
             default_hotkey_backend: BackendKind::default_for_session(),
@@ -85,8 +97,11 @@ impl AppState {
             midi: MidiState::default(),
             url_import: None,
             url_import_unavailable: None,
+            delete: None,
             record: None,
             input_devices: Vec::new(),
+            levels: Levels::default(),
+            plays: Plays::default(),
         }
     }
 
@@ -103,16 +118,19 @@ impl AppState {
         self.tab_clips()
     }
 
-    /// Clips of all tabs whose shown name or file name contains the search, ignoring case.
+    /// Clips of all tabs whose shown name or file name contains the search, ignoring case, in the
+    /// board order.
     pub(super) fn search_results(&self) -> Vec<ClipId> {
         let query = self.search.trim().to_lowercase();
-        (self.library.sounds())
+        let mut results: Vec<ClipId> = (self.library.sounds())
             .flat_map(|sound| self.clips_of(&sound.path))
             .filter(|clip| {
                 self.display_name(clip).to_lowercase().contains(&query)
                     || file_stem(&clip.path).to_lowercase().contains(&query)
             })
-            .collect()
+            .collect();
+        self.sort_clips(&mut results);
+        results
     }
 
     /// The name on the clip's tile: the one given in "Edit sound", else the file name (numbered
@@ -120,17 +138,26 @@ impl AppState {
     pub fn display_name(&self, clip: &ClipId) -> String {
         self.sound_config(clip)
             .and_then(|meta| meta.name)
-            .unwrap_or_else(|| default_name(&file_stem(&clip.path), clip.clip))
+            .unwrap_or_else(|| self.default_name(clip))
     }
 
-    /// Plays the clip with its volume and trim from the config.
+    /// The name the clip shows without a name of its own (see [`default_name`]).
+    pub fn default_name(&self, clip: &ClipId) -> String {
+        let position = self
+            .clips_of(&clip.path)
+            .iter()
+            .position(|other| other == clip);
+        default_name(&file_stem(&clip.path), position.unwrap_or_default())
+    }
+
+    /// Plays the clip with its trim from the config, at its volume times its auto level.
     pub fn play_request(&self, clip: &ClipId) -> Option<PlayRequest> {
         let meta = self.sound_config(clip)?;
         Some(PlayRequest {
             path: clip.path.clone(),
             clip: clip.clip,
             trim: meta.trim(),
-            volume: meta.volume,
+            volume: meta.level_volume(),
             destination: Destination::Everywhere,
         })
     }
@@ -187,10 +214,11 @@ impl AppState {
             .collect()
     }
 
-    /// What a tile says below its name, e.g. `0:01.20 · Note 36 · Ctrl+F13`: its
-    /// [`Self::length_label`] and [`Self::trigger_label`].
+    /// What a tile says below its name, e.g. `0:01.20 · ▶ 12 · Note 36 · Ctrl+F13`: its
+    /// [`Self::length_label`], [`Self::play_label`] and [`Self::trigger_label`].
     pub fn subtitle(&self, clip: &ClipId) -> String {
-        let parts = [self.length_label(clip), self.trigger_label(clip)];
+        let plays = self.play_label(clip).unwrap_or_default();
+        let parts = [self.length_label(clip), plays, self.trigger_label(clip)];
         let parts: Vec<String> = parts.into_iter().filter(|part| !part.is_empty()).collect();
         parts.join(" · ")
     }
@@ -465,6 +493,20 @@ mod tests {
     }
 
     #[test]
+    fn plays_use_the_auto_level() {
+        let mut f = fixture();
+        let [airhorn, bruh] = [0, 1].map(|index| f.state.visible_clips()[index].clone());
+        f.state
+            .sound_config_mut(&bruh)
+            .expect("in a tab")
+            .auto_gain_db = Some(-6.0);
+        let volume = f.state.play_request(&bruh).expect("plays").volume;
+        assert!((volume - 0.501).abs() < 1e-3, "{volume}");
+        let legacy = f.state.play_request(&airhorn).expect("plays").volume;
+        assert_eq!(legacy, 0.5);
+    }
+
+    #[test]
     fn sound_metadata_is_created_on_first_change() {
         let mut f = fixture();
         let bruh = f.state.visible_clips()[1].clone();
@@ -594,9 +636,6 @@ mod tests {
         assert!(f.state.move_clip(&airhorn, &intro, false));
         assert_eq!(shown(&f.state), ["Bruh", "Airhorn", "Intro"]);
         assert!(!f.state.move_clip(&airhorn, &intro, false), "already there");
-        assert!(f.state.sort_by_name());
-        assert_eq!(shown(&f.state), ["Airhorn", "Intro", "Bruh"]);
-        assert!(!f.state.sort_by_name());
     }
 
     #[test]

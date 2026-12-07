@@ -16,7 +16,7 @@ pub fn dialog(state: &AppState) -> Option<Dialog> {
     state.settings_open.then(|| Dialog {
         view: View::Settings,
         title: "Settings".to_owned(),
-        size: [560.0, 440.0],
+        size: [560.0, 474.0],
         resizable: false,
     })
 }
@@ -67,6 +67,12 @@ fn rows(ui: &mut egui::Ui, state: &AppState, actions: &mut Vec<Action>) {
     if let Some(kind) = choice_row(ui, "Hotkey backend:", backend, backend_options) {
         actions.push(Action::ChangeSetting(Setting::HotkeyBackend(kind)));
     }
+    ui.label("Board:");
+    let mut show = settings.show_play_counts;
+    if ui.checkbox(&mut show, "Show play counts").changed() {
+        actions.push(Action::ChangeSetting(Setting::ShowPlayCounts(show)));
+    }
+    ui.end_row();
 }
 
 #[cfg(target_os = "macos")]

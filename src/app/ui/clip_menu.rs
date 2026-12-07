@@ -5,6 +5,7 @@ use eframe::egui::{self, Color32, color_picker};
 use super::tile_color;
 use crate::app::{Action, AppState, ClipId, Group};
 use crate::color::TileColor;
+use crate::config::LevelState;
 
 pub fn show(ui: &mut egui::Ui, state: &AppState, clip: &ClipId, actions: &mut Vec<Action>) {
     let mut item = |label: &str, action: fn(ClipId) -> Action| {
@@ -16,25 +17,14 @@ pub fn show(ui: &mut egui::Ui, state: &AppState, clip: &ClipId, actions: &mut Ve
     item("✏ Edit…", Action::EditSound);
     item("Rename…", Action::RenameSound);
     item("Duplicate", Action::DuplicateClip);
-    // The file's own clip goes away with the file.
-    if clip.clip != 0 {
-        item("Delete clip", Action::DeleteClip);
+    if state.level_state(clip) == LevelState::Legacy {
+        item("Use auto level", Action::UseAutoLevel);
     }
+    item("🗑 Delete…", Action::DeleteClip);
     ui.separator();
     category_menu(ui, state, clip, actions);
     ui.separator();
     color_menu(ui, state, clip, actions);
-    if !state.is_searching() {
-        ui.separator();
-        let sorted = (state.config.tabs.get(state.tab)).is_none_or(|tab| tab.order.is_empty());
-        if ui
-            .add_enabled(!sorted, egui::Button::new("Sort by name"))
-            .clicked()
-        {
-            actions.push(Action::SortByName);
-            ui.close();
-        }
-    }
 }
 
 /// "Category": the categories of the clip's tab, none, or a new one.

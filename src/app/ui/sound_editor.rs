@@ -39,7 +39,7 @@ pub fn body(ui: &mut egui::Ui, state: &AppState, actions: &mut Vec<Action>) {
 fn sections(ui: &mut egui::Ui, state: &AppState, editor: &SoundEditor, actions: &mut Vec<Action>) {
     name_section(ui, editor, actions);
     trim_section(ui, state, editor, actions);
-    volume_section(ui, editor, actions);
+    volume_section(ui, state, editor, actions);
     color_section(ui, editor, actions);
     hotkey_section(ui, state, editor, actions);
     midi_section(ui, state, editor, actions);
@@ -263,15 +263,30 @@ fn preview_button(
     }
 }
 
-fn volume_section(ui: &mut egui::Ui, editor: &SoundEditor, actions: &mut Vec<Action>) {
+/// The level label, then the volume slider: an offset to the auto level, or the plain volume of a
+/// legacy clip (with the button to switch it to auto leveling).
+fn volume_section(
+    ui: &mut egui::Ui,
+    state: &AppState,
+    editor: &SoundEditor,
+    actions: &mut Vec<Action>,
+) {
+    let legacy = editor.is_legacy(state);
+    ui.label(state.editor_level_label(editor));
     ui.horizontal(|ui| {
-        let caption = ui.label("Volume:");
+        let caption = ui.label(if legacy { "Volume:" } else { "Volume offset:" });
         let mut percent = editor.volume * 100.0;
         let slider = egui::Slider::new(&mut percent, 0.0..=200.0)
             .suffix(" %")
             .fixed_decimals(0);
         if ui.add(slider).labelled_by(caption.id).changed() {
             actions.push(Action::Editor(EditorAction::Volume(percent / 100.0)));
+        }
+        if legacy {
+            let hint = "Resets the volume to 100 % and levels the sound automatically";
+            if ui.button("Use auto level").on_hover_text(hint).clicked() {
+                actions.push(Action::Editor(EditorAction::UseAutoLevel));
+            }
         }
     });
 }
