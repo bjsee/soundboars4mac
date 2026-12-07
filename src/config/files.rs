@@ -229,7 +229,13 @@ mod tests {
     fn tab() -> TabConfig {
         TabConfig {
             path: "/sounds".into(),
-            sounds: BTreeMap::from([("a.wav".to_owned(), sound(0.5))]),
+            sounds: BTreeMap::from([(
+                "a.wav".to_owned(),
+                SoundConfig {
+                    auto_gain_db: Some(-4.2),
+                    ..sound(0.5)
+                },
+            )]),
             order: vec![ClipKey::new("a.wav", 0)],
             categories: vec![
                 CategoryConfig::new("Music"),

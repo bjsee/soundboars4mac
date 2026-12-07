@@ -77,6 +77,20 @@ fn tabs(ui: &mut egui::Ui, state: &AppState, actions: &mut Vec<Action>) {
                 actions.push(Action::RemoveTab(index));
                 ui.close();
             }
+            let marked = !state.legacy_clips(index).is_empty();
+            if ui
+                .add_enabled(
+                    marked,
+                    egui::Button::new("Use auto level for all marked sounds…"),
+                )
+                .on_hover_text(
+                    "Reset the volume of hand-adjusted sounds and level them automatically",
+                )
+                .clicked()
+            {
+                actions.push(Action::AskLevelAll(index));
+                ui.close();
+            }
         });
     }
     if ui

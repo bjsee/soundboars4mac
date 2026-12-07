@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use super::decode::{DecodeError, Samples};
 use super::format::{CHANNELS, SAMPLE_RATE};
 use super::graph::{RecordingApp, Source};
+use super::level::gain_db;
 use super::link_plan::sums_channels;
 use super::loader::{Decoded, SoundCache};
 use super::mixer::{Command, MixerHandle, Play, Retrigger, SoundId, VoiceId};
@@ -48,7 +49,7 @@ pub enum Destination {
 }
 
 /// A part of a sound file, in milliseconds from its start. Out-of-range values are clamped.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct Trim {
     pub start_ms: u64,
     /// `None` plays to the end.
@@ -103,6 +104,20 @@ pub enum EngineEvent {
         path: PathBuf,
         waveform: Result<Waveform, String>,
     },
+    /// The gain asked for with [`Message::MeasureLevel`]: the same request, answered.
+    Level {
+        path: PathBuf,
+        clip: u32,
+        trim: Option<Trim>,
+        gain_db: f32,
+    },
+    /// A [`Message::MeasureLevel`] that can't be answered: the sound couldn't be decoded, or the
+    /// `level` thread isn't running.
+    LevelFailed {
+        path: PathBuf,
+        clip: u32,
+        trim: Option<Trim>,
+    },
 }
 
 /// Everything the control thread reacts to.
@@ -112,6 +127,12 @@ pub enum Message {
     StopAll,
     StopPreview,
     LoadWaveform(PathBuf),
+    /// Measures the gain that levels the trimmed part of a sound; see [`EngineEvent::Level`].
+    MeasureLevel {
+        path: PathBuf,
+        clip: u32,
+        trim: Option<Trim>,
+    },
     Preload(Vec<PathBuf>),
     SetCallVolume(f32),
     SetLocalVolume(f32),
@@ -122,6 +143,22 @@ pub enum Message {
     PipeWire(Event),
     Decoded(Decoded),
     Quit,
+}
+
+/// A level to measure once its sound is decoded.
+#[derive(Debug, Clone, PartialEq)]
+struct LevelRequest {
+    path: PathBuf,
+    clip: u32,
+    trim: Option<Trim>,
+}
+
+/// A level request with its decoded sound, for the `level` thread.
+struct LevelJob {
+    request: LevelRequest,
+    samples: Samples,
+    /// The frames to measure.
+    frames: (usize, usize),
 }
 
 /// A voice that at least one mixer still plays.
@@ -149,6 +186,10 @@ pub struct Controller {
     waiting: Vec<PlayRequest>,
     /// Sounds whose waveform is wanted once they are decoded.
     waiting_waveforms: Vec<PathBuf>,
+    /// Levels wanted once their sound is decoded.
+    waiting_levels: Vec<LevelRequest>,
+    /// Jobs for the `level` thread; `None` if it couldn't be started.
+    level_jobs: Option<mpsc::Sender<LevelJob>>,
     voices: HashMap<VoiceId, ActiveVoice>,
     next_voice: VoiceId,
 }
@@ -162,6 +203,7 @@ impl Controller {
         events: mpsc::Sender<EngineEvent>,
         playing: Arc<Mutex<Vec<Playing>>>,
     ) -> Self {
+        let level_jobs = spawn_level_worker(&events);
         Self {
             cache,
             inject,
@@ -177,6 +219,8 @@ impl Controller {
             sound_ids: HashMap::new(),
             waiting: Vec::new(),
             waiting_waveforms: Vec::new(),
+            waiting_levels: Vec::new(),
+            level_jobs,
             voices: HashMap::new(),
             next_voice: 0,
         }
@@ -195,6 +239,9 @@ impl Controller {
             Message::StopAll => self.stop_all(),
             Message::StopPreview => self.stop_preview(),
             Message::LoadWaveform(path) => self.load_waveform(path),
+            Message::MeasureLevel { path, clip, trim } => {
+                self.measure_level(LevelRequest { path, clip, trim });
+            }
             Message::Preload(paths) => self.preload(paths),
             Message::SetCallVolume(volume) => {
                 self.call_volume = volume.clamp(0.0, 1.0);
@@ -264,8 +311,15 @@ impl Controller {
         self.waiting = still_waiting;
         let waveform_wanted = self.waiting_waveforms.contains(&path);
         self.waiting_waveforms.retain(|waiting| *waiting != path);
+        let (levels, still_waiting): (Vec<_>, _) = std::mem::take(&mut self.waiting_levels)
+            .into_iter()
+            .partition(|request| request.path == path);
+        self.waiting_levels = still_waiting;
         match result {
             Ok(samples) => {
+                for request in levels {
+                    self.queue_level(request, Samples::clone(&samples));
+                }
                 for request in ready {
                     self.start(request, Samples::clone(&samples));
                 }
@@ -274,6 +328,9 @@ impl Controller {
                 }
             }
             Err(error) => {
+                for request in levels {
+                    self.level_failed(request);
+                }
                 if waveform_wanted {
                     let waveform = Err(error.to_string());
                     let path = path.clone();
@@ -284,6 +341,43 @@ impl Controller {
                 }
             }
         }
+    }
+
+    fn measure_level(&mut self, request: LevelRequest) {
+        match self.cache.get(&request.path) {
+            Some(samples) => {
+                let samples = Samples::clone(samples);
+                self.queue_level(request, samples);
+            }
+            None => {
+                self.cache.load(&request.path);
+                self.waiting_levels.push(request);
+            }
+        }
+    }
+
+    /// Hands the measurement to the `level` thread: it takes a pass over the sound, which would
+    /// hold up the control thread.
+    fn queue_level(&self, request: LevelRequest, samples: Samples) {
+        let frames = trim_frames(request.trim, samples.len() / CHANNELS);
+        let job = LevelJob {
+            request,
+            samples,
+            frames,
+        };
+        let Some(jobs) = &self.level_jobs else {
+            self.level_failed(job.request);
+            return;
+        };
+        // Fails only if the thread is gone (its start failure was reported already).
+        if let Err(mpsc::SendError(job)) = jobs.send(job) {
+            self.level_failed(job.request);
+        }
+    }
+
+    fn level_failed(&self, request: LevelRequest) {
+        let LevelRequest { path, clip, trim } = request;
+        self.emit(EngineEvent::LevelFailed { path, clip, trim });
     }
 
     fn load_waveform(&mut self, path: PathBuf) {
@@ -409,7 +503,11 @@ impl Controller {
     fn invalidate(&mut self, path: &Path) {
         self.cache.invalidate(path);
         let waited_for = self.waiting.iter().any(|request| request.path == path)
-            || self.waiting_waveforms.iter().any(|waiting| waiting == path);
+            || self.waiting_waveforms.iter().any(|waiting| waiting == path)
+            || self
+                .waiting_levels
+                .iter()
+                .any(|waiting| waiting.path == path);
         if waited_for {
             self.cache.load(path);
         }
@@ -505,6 +603,38 @@ fn send(
     let message = format!("the {stream} stream isn't playing; a command was dropped");
     let _ = events.send(EngineEvent::Error(message));
     false
+}
+
+/// Starts the thread that measures levels, one job at a time; it ends when the controller (the
+/// jobs' sender) is dropped. If it can't start, that is reported and levels are not measured.
+fn spawn_level_worker(events: &mpsc::Sender<EngineEvent>) -> Option<mpsc::Sender<LevelJob>> {
+    let (jobs, queue) = mpsc::channel::<LevelJob>();
+    let events_for_worker = events.clone();
+    let spawned = thread::Builder::new()
+        .name("level".to_owned())
+        .spawn(move || {
+            for job in queue {
+                let (start, end) = job.frames;
+                let gain_db = gain_db(&job.samples[start * CHANNELS..end * CHANNELS]);
+                let LevelRequest { path, clip, trim } = job.request;
+                let event = EngineEvent::Level {
+                    path,
+                    clip,
+                    trim,
+                    gain_db,
+                };
+                // Fails only if the engine is gone, and then nobody is listening anymore.
+                let _ = events_for_worker.send(event);
+            }
+        });
+    match spawned {
+        Ok(_) => Some(jobs),
+        Err(error) => {
+            let message = format!("could not start the level thread: {error}");
+            let _ = events.send(EngineEvent::Error(message));
+            None
+        }
+    }
 }
 
 /// The frame range of a sound with `frames` frames to play for `trim`.
@@ -1007,6 +1137,145 @@ mod tests {
         let (_, waveform) = waveform_event(&fixture);
         assert!(waveform.is_err());
         assert!(fixture.events().is_empty(), "no play failed");
+    }
+
+    /// A fixture whose "decoder" yields two seconds: a loud sine, then near silence.
+    fn level_fixture() -> Fixture {
+        let mut fixture = Fixture::new();
+        let rate = SAMPLE_RATE as usize;
+        let decode = move |_: &Path| {
+            let mut samples = Vec::with_capacity(2 * rate * CHANNELS);
+            for frame in 0..2 * rate {
+                let amplitude = if frame < rate { 0.5 } else { 0.0005 };
+                let phase = frame as f32 * 440.0 * std::f32::consts::TAU / rate as f32;
+                let value = amplitude * phase.sin();
+                samples.extend([value, value]);
+            }
+            Ok(Samples::from(samples))
+        };
+        let (decoded_tx, decoded) = mpsc::channel();
+        let on_decoded = move |decoded| {
+            let _ = decoded_tx.send(decoded);
+        };
+        fixture.controller.cache = SoundCache::new(decode, on_decoded).expect("spawns");
+        fixture.decoded = decoded;
+        fixture
+    }
+
+    fn measure(path: &str, clip: u32, trim: Option<Trim>) -> Message {
+        Message::MeasureLevel {
+            path: path.into(),
+            clip,
+            trim,
+        }
+    }
+
+    fn level_event(fixture: &Fixture) -> (PathBuf, u32, Option<Trim>, f32) {
+        loop {
+            match fixture.events.recv_timeout(TIMEOUT).expect("a level") {
+                EngineEvent::Level {
+                    path,
+                    clip,
+                    trim,
+                    gain_db,
+                } => return (path, clip, trim, gain_db),
+                _ => continue,
+            }
+        }
+    }
+
+    #[test]
+    fn levels_come_from_the_trimmed_range() {
+        let mut fixture = level_fixture();
+        let loud = Some(Trim {
+            start_ms: 0,
+            end_ms: Some(1000),
+        });
+        fixture.send(measure("a.wav", 3, loud));
+        fixture.finish_decode();
+        let (path, clip, trim, gain_db) = level_event(&fixture);
+        assert_eq!((path.as_path(), clip, trim), (Path::new("a.wav"), 3, loud));
+        assert!(gain_db < 0.0, "{gain_db}");
+
+        // Cached now, and the quiet second is boosted.
+        let quiet = Some(Trim {
+            start_ms: 1000,
+            end_ms: None,
+        });
+        fixture.send(measure("a.wav", 0, quiet));
+        let (_, clip, trim, gain_db) = level_event(&fixture);
+        assert_eq!((clip, trim), (0, quiet));
+        assert!(gain_db > 0.0, "{gain_db}");
+    }
+
+    #[test]
+    fn every_request_for_a_sound_is_answered() {
+        let mut fixture = level_fixture();
+        fixture.send(measure("a.wav", 0, None));
+        fixture.send(measure("a.wav", 1, None));
+        fixture.finish_decode();
+        let mut clips = vec![level_event(&fixture).1, level_event(&fixture).1];
+        clips.sort_unstable();
+        assert_eq!(clips, [0, 1]);
+    }
+
+    #[test]
+    fn trims_past_the_end_are_clamped() {
+        let mut fixture = level_fixture();
+        let past = Some(Trim {
+            start_ms: 60_000,
+            end_ms: None,
+        });
+        fixture.send(measure("a.wav", 0, past));
+        fixture.finish_decode();
+        assert_eq!(level_event(&fixture).3, 0.0);
+    }
+
+    /// The next level event: measured or failed.
+    fn level_answer(fixture: &Fixture) -> EngineEvent {
+        loop {
+            let event = fixture.events.recv_timeout(TIMEOUT).expect("an answer");
+            if matches!(
+                event,
+                EngineEvent::Level { .. } | EngineEvent::LevelFailed { .. }
+            ) {
+                return event;
+            }
+        }
+    }
+
+    #[test]
+    fn levels_of_undecodable_sounds_fail() {
+        let mut fixture = Fixture::new();
+        fixture.send(measure("bad.wav", 2, None));
+        fixture.finish_decode();
+        let EngineEvent::LevelFailed { path, clip, trim } = level_answer(&fixture) else {
+            panic!("measured an undecodable sound");
+        };
+        assert_eq!(
+            (path.as_path(), clip, trim),
+            (Path::new("bad.wav"), 2, None)
+        );
+    }
+
+    #[test]
+    fn levels_fail_without_the_level_thread() {
+        let mut fixture = level_fixture();
+        fixture.controller.level_jobs = None;
+        fixture.send(measure("a.wav", 0, None));
+        fixture.finish_decode();
+        let failed = level_answer(&fixture);
+        assert!(
+            matches!(
+                failed,
+                EngineEvent::LevelFailed {
+                    clip: 0,
+                    trim: None,
+                    ..
+                }
+            ),
+            "{failed:?}"
+        );
     }
 
     #[test]

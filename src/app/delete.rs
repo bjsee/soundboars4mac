@@ -37,6 +37,7 @@ impl AppState {
         };
         config.sounds.remove(&key);
         config.order.retain(|entry| entry.file != key);
+        self.forget_awaited_levels(|clip| clip.path == path);
         true
     }
 }

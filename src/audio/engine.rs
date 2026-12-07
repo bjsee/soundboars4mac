@@ -7,7 +7,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use super::AudioError;
-use super::controller::{Controller, EngineEvent, Message, PlayRequest, Playing};
+use super::controller::{Controller, EngineEvent, Message, PlayRequest, Playing, Trim};
 use super::decode::decode_file;
 use super::loader::SoundCache;
 use super::mixer::{Mixer, Retrigger};
@@ -89,6 +89,17 @@ impl AudioEngine {
     /// needed); it arrives as [`EngineEvent::Waveform`].
     pub fn load_waveform(&self, path: &Path) {
         self.send(Message::LoadWaveform(path.to_owned()));
+    }
+
+    /// Measures the gain that levels `trim` of clip `clip` of the sound at `path` in the
+    /// background (decoding it first if needed); it arrives as [`EngineEvent::Level`], or as
+    /// [`EngineEvent::LevelFailed`] if the sound can't be decoded.
+    pub fn measure_level(&self, path: &Path, clip: u32, trim: Option<Trim>) {
+        self.send(Message::MeasureLevel {
+            path: path.to_owned(),
+            clip,
+            trim,
+        });
     }
 
     /// Decodes the sounds at `paths` in the background, so they play right away; decoded sounds

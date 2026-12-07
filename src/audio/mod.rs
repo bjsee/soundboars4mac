@@ -7,6 +7,7 @@ pub mod decode;
 mod engine;
 mod format;
 pub mod graph;
+pub mod level;
 pub mod link_plan;
 pub mod loader;
 pub mod mixer;

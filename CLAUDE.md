@@ -19,6 +19,7 @@ a chosen app's recording stream.
 | Hotkeys | `trait HotkeyBackend` with two impls: XDG GlobalShortcuts portal (`ashpd`) and X11 (`global-hotkey`, X11-only; won't fire on Wayland-native focus). Backends report capabilities (e.g. Hyprland's portal ignores `preferred_trigger` → UI shows the Hyprland config bind line instead of a record button). |
 | MIDI | `midir`, MIDI-learn mode, `(port name, channel, note/CC)` mapping, hotplug by polling. |
 | Library | Folder-based: every added folder is a tab, watched with `notify`. Per-sound metadata (name, color, category, hotkey, MIDI, trim, volume), the tile order and the categories live in the tab folder's `.soundboars.toml` (so syncing the folder between devices syncs them), keyed by path relative to the folder. Tabs have no custom names (the folder's name). A file can be on the board several times as **clips** (config only, the file is never copied); renaming never renames the file. **Categories** are per tab, one per clip (no tags); the board layout (sections / two panes) and display (tiles / list) are global settings. |
+| Leveling | Every clip is **auto-leveled** over its trimmed range: EBU R128 integrated loudness (`ebur128`, loudest momentary loudness when the gate leaves no integrated value, e.g. very short sounds, padded to 400 ms) to −14 LUFS, a boost capped at +12 dB and never lifting the sample peak above 0 dBFS (cuts unlimited, silence 0 dB). The gain is stored as `SoundConfig::auto_gain_db` (rounded to 0.1 dB, per clip, re-measured when the trim or file changes); a leveled clip plays `volume × 10^(auto_gain_db/20)`, so `volume` is only the user's offset (the editor calls it "Volume offset"). **Legacy** clips (no stored level, `volume != 1.0`: hand-adjusted before leveling) keep playing at `volume` alone and are marked (⚠) until the user picks "Use auto level" (resets `volume` to 1.0) per clip or per tab (after a confirm). Pending = no level, `volume == 1.0`. Mixed app versions on one synced folder aren't supported (an older app ignores `auto_gain_db` and plays leveled clips at the offset only). |
 | Trimming | **Non-destructive**: `start_ms`/`end_ms` stored in config, audio files never modified. Waveform = min/max peaks computed in the background. |
 | URL import | Spawn `yt-dlp -x --audio-format mp3 …` into the chosen tab folder (via a hidden staging folder), parse progress, then open "Edit sound" (trim editor). |
 | Recording | "🎤 Record" dialog → a PipeWire capture stream `soundboars-recorder` (default mic, default sink monitor via `stream.capture.sink`, or a device via `target.object`) → 16-bit 48 kHz stereo WAV (`hound`) in the tab folder, then "Edit sound". |
@@ -114,6 +115,13 @@ scripts/in-container.sh scripts/test-headless.sh run cargo run --example play   
 - `PlayRequest`/`Playing` carry a `clip` id besides the path: several clips share one file (and its
   decoded buffer), but retrigger and stop per `(path, clip)`; stopping a file (it changed on disk)
   stops all its clips.
+- Levels: `AudioEngine::measure_level(path, clip, trim)` (`Message::MeasureLevel`) decodes through
+  the same cache (waiting like waveforms), then hands the trimmed slice to the `level` thread (one
+  job at a time; `audio::level::gain_db`, constants `TARGET_LUFS`/`MAX_BOOST_DB`) →
+  `EngineEvent::Level { path, clip, trim, gain_db }` (unrounded; echoes the request's trim so stale
+  answers can be dropped) or `EngineEvent::LevelFailed` (undecodable sound, no `level` thread).
+  `PlayRequest::volume` is already the leveled volume (`SoundConfig::level_volume`), the engine
+  knows nothing about levels.
 - The dev profile builds dependencies with `opt-level = 3` and the crate with `1` (rubato's generics
   are monomorphized in our crate; unoptimized decoding was far too slow for `cargo run`).
 - Previews: `PlayRequest { destination: Destination::Preview, .. }` plays only on the local
@@ -146,7 +154,9 @@ scripts/in-container.sh scripts/test-headless.sh run cargo run --example play   
   (`SoundConfig`, keyed by path relative to the tab folder): `name` (shown instead of the file
   name), `color` (`color::TileColor`: a preset name like `"red"` or `"#ff8800"`; invalid values are
   dropped with a warning), `category` (a name from its tab's `categories`; unknown names count as
-  uncategorized), volume, trim, hotkey, MIDI, and `clips` (`ClipConfig { id ≥ 1,
+  uncategorized), volume (the offset to `auto_gain_db` once leveled), `auto_gain_db` (skipped when
+  `None`; `level_state()` → `LevelState::{Pending, Leveled(dB), Legacy}`, `level_volume()`,
+  `round_gain`), trim, hotkey, MIDI, and `clips` (`ClipConfig { id ≥ 1,
   #[serde(flatten)] config }`: more clips of the same file; nested clips and bad ids are dropped
   on load); hotkey, shortcut id and MIDI sync too. `tabs[i].order` is the dragged tile order as `ClipKey`s (`"Airhorn.wav"`,
   `"Airhorn.wav#2"`), empty = by name. `tabs[i].categories` (`CategoryConfig { name, collapsed }`,
@@ -236,9 +246,33 @@ scripts/in-container.sh scripts/test-headless.sh run cargo run --example play   
   window's close button arrives as `dialog::close_requested(ui)` — treat it as Cancel. When a
   dialog's state goes away, `close_if_gone` closes its window from its own pass (needs the eframe
   patch). Non-resizable dialogs (Settings, Rename sound, New/Rename category, Add sound from URL,
-  Record sound, Delete sound) get min = max size, which makes Hyprland/sway float them, and scroll content that doesn't fit;
+  Record sound, Delete sound, Use auto level) get min = max size, which makes Hyprland/sway float them, and scroll content that doesn't fit;
   "Edit sound" stays resizable. Kittest embeds viewports as `egui::Window`s (a dialog's title is its label there).
   Adjust `size` when adding content. Opening a *new* dialog still needs a main-window pass.
+- Auto level (`app/level.rs`, pure `AppState` logic, unit-tested): `Levels` tracks requests per
+  `(ClipId, trim)` with an `outstanding` count (a file change marks them `stale` and asks again;
+  stale/trim-mismatched answers are dropped), a purpose (`Store` writes `auto_gain_db` rounded and
+  marks the config dirty; `Display` only keeps the number for legacy clips, "would be +x dB") and a
+  `done` outcome (`Stored`/`Displayed`/`Failed`) per clip so nothing is measured twice. `App`
+  calls `request_levels` after every `apply`, in `library_changed` and in `folder_file_changed`
+  (not without an audio engine) and feeds `EngineEvent::Level`/`LevelFailed` back. `awaiting`
+  (per `ClipId`, whatever the trim) holds clips whose next level is stored whatever their volume:
+  set by every `Store` request and by `await_level` (`use_auto_level`, or saving the editor after
+  its "Use auto level"), cleared when a level is stored, the current trim's measurement fails or
+  the clip/file is deleted; such a clip counts as pending (`level_state`) and is requested as
+  `Store` for any new trim, so a clip saved with a new trim and volume before its first level
+  lands still gets leveled. `level_label` ("Auto level: +3.2 dB" / "measuring…" / "no audio
+  engine" / "couldn't measure the sound" / "Not leveled (would be …)"), `editor_level_label`
+  (after the editor's "Use auto level": "Auto level: +3.2 dB once saved" from the display level),
+  `level_hover` (tile hover text) and `use_auto_level` (legacy only: volume 1.0, drops the
+  display level, switches the request to `Store`). Legacy tiles show ⚠ before their triggers and
+  the clip menu offers "Use auto level"; the editor's volume section shows the label and, for
+  legacy clips, a button (`EditorAction::UseAutoLevel` sets `SoundEditor::use_auto_level`: the
+  slider stays "Volume offset:" whatever it's moved to, previews play with the stored level, else
+  after "Use auto level" with the display level; saving never touches `auto_gain_db`). The tab's
+  context menu has "Use auto level for all marked sounds…" → `LevelAllDialog { tab }`
+  (`ui/level_all.rs`, "Use auto level"/"Cancel" buttons = `LevelAllAction::{Confirm, Close}`;
+  Esc/close cancels; `legacy_clips(tab)`). Duplicates copy `auto_gain_db`.
 - "Rename sound" (`app/rename.rs` state, `app/ui/rename.rs`): opened by `Action::RenameSound(clip)`
   (tile menu); name field focused, Enter saves, Esc/close cancels. A blank name or the clip's
   default name is saved as no name (`clips::saved_name`, shared with the editor).
@@ -387,7 +421,7 @@ scripts/in-container.sh scripts/test-headless.sh run cargo run --example play   
 winit 0.30 never sets an `xdg_toplevel` parent on Wayland, so tiling compositors don't know our
 dialogs are dialogs. Hyprland (`suggestsFloat = parent || min size == max size`, checked in
 0.57.2's source) and sway float fixed-size windows, so the non-resizable dialogs (Settings, Rename
-sound, New/Rename category, Add sound from URL, Record sound, Delete sound) float on their own (verified on a headless sway). "Edit sound" is
+sound, New/Rename category, Add sound from URL, Record sound, Delete sound, Use auto level) float on their own (verified on a headless sway). "Edit sound" is
 resizable and needs a rule by app ID (`me.maxjoehnk.soundboars`) and initial title. Hyprland ≥ 0.55
 (Lua config, [wiki](https://wiki.hypr.land/0.57.0/configuring/core/rules/window-rules/); RE2
 regex):

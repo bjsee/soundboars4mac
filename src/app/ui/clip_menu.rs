@@ -5,6 +5,7 @@ use eframe::egui::{self, Color32, color_picker};
 use super::tile_color;
 use crate::app::{Action, AppState, ClipId, Group};
 use crate::color::TileColor;
+use crate::config::LevelState;
 
 pub fn show(ui: &mut egui::Ui, state: &AppState, clip: &ClipId, actions: &mut Vec<Action>) {
     let mut item = |label: &str, action: fn(ClipId) -> Action| {
@@ -16,6 +17,9 @@ pub fn show(ui: &mut egui::Ui, state: &AppState, clip: &ClipId, actions: &mut Ve
     item("✏ Edit…", Action::EditSound);
     item("Rename…", Action::RenameSound);
     item("Duplicate", Action::DuplicateClip);
+    if state.level_state(clip) == LevelState::Legacy {
+        item("Use auto level", Action::UseAutoLevel);
+    }
     item("🗑 Delete…", Action::DeleteClip);
     ui.separator();
     category_menu(ui, state, clip, actions);

@@ -13,6 +13,7 @@ use eframe::egui::{
 use super::{clip_menu, tile_color};
 use crate::app::{Action, AppState, ClipId};
 use crate::color::TileColor;
+use crate::config::LevelState;
 
 pub const ROUNDING: f32 = 6.0;
 /// The progress bar's height and its distance from the clip's edges.
@@ -82,7 +83,7 @@ pub fn show(
         let content = Content {
             name,
             length: state.length_label(clip),
-            triggers: state.trigger_label(clip),
+            triggers: footer_triggers(state, clip),
             progress,
         };
         let look = Look::new(ui, state.tile_color(clip), &response, progress.is_some());
@@ -101,8 +102,26 @@ pub fn show(
             actions.push(Action::Play(clip.clone()));
         }
         response.context_menu(|ui| clip_menu::show(ui, state, clip, actions));
-        response.on_hover_text(format!("{}\n{}", content.name, clip.path.display()));
+        let mut hover = format!("{}\n{}", content.name, clip.path.display());
+        if let Some(level) = state.level_hover(clip) {
+            hover = format!("{hover}\n{level}");
+        }
+        response.on_hover_text(hover);
     });
+}
+
+/// Marks clips whose volume was set by hand before auto leveling.
+const NOT_LEVELED_MARKER: &str = "⚠";
+
+/// The triggers for the footer, led by [`NOT_LEVELED_MARKER`] on legacy clips.
+fn footer_triggers(state: &AppState, clip: &ClipId) -> String {
+    let triggers = state.trigger_label(clip);
+    if state.level_state(clip) != LevelState::Legacy {
+        return triggers;
+    }
+    format!("{NOT_LEVELED_MARKER} {triggers}")
+        .trim_end()
+        .to_owned()
 }
 
 /// The colors of a clip in its current state.

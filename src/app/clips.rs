@@ -88,6 +88,7 @@ impl AppState {
             config: SoundConfig {
                 name: Some(name),
                 volume: copied.volume,
+                auto_gain_db: copied.auto_gain_db,
                 start_ms: copied.start_ms,
                 end_ms: copied.end_ms,
                 color: copied.color,
@@ -114,6 +115,7 @@ impl AppState {
                 file.clips.retain(|extra| extra.id != clip.clip);
             }
             self.forget_order(clip);
+            self.forget_awaited_levels(|id| id == clip);
             return vec![clip.clone()];
         }
         let Some(moved) = self.promote_lowest_clip(&clip.path) else {
@@ -121,6 +123,7 @@ impl AppState {
         };
         self.forget_order(clip);
         self.rename_in_order(&moved, clip);
+        self.forget_awaited_levels(|id| id == clip || id == &moved);
         vec![clip.clone(), moved]
     }
 
@@ -214,7 +217,9 @@ mod tests {
     #[test]
     fn duplicates_copy_name_volume_trim_and_color_but_not_triggers() {
         let mut f = fixture();
-        f.state.sound_config_mut(&f.clip(0)).expect("exists").color = "teal".parse().ok();
+        let source = f.state.sound_config_mut(&f.clip(0)).expect("exists");
+        source.color = "teal".parse().ok();
+        source.auto_gain_db = Some(-4.2);
         let copy = f.state.duplicate_clip(&f.clip(0)).expect("duplicated");
         assert_eq!(copy, f.clip(1));
         assert_eq!(
@@ -222,6 +227,7 @@ mod tests {
             Some(SoundConfig {
                 name: Some("Airhorn (2)".to_owned()),
                 volume: 0.5,
+                auto_gain_db: Some(-4.2),
                 start_ms: 100,
                 end_ms: Some(900),
                 color: "teal".parse().ok(),

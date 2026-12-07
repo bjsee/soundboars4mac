@@ -289,6 +289,10 @@ pub struct SoundConfig {
     pub name: Option<String>,
     /// The sound's own volume; `1.0` plays it as it is.
     pub volume: f32,
+    /// The measured auto level of the clip's trimmed range, rounded to 0.1 dB; `None` until
+    /// measured, and for clips adjusted by hand before auto leveling.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_gain_db: Option<f32>,
     #[serde(skip_serializing_if = "is_zero")]
     pub start_ms: u64,
     pub end_ms: Option<u64>,
@@ -327,6 +331,7 @@ impl Default for SoundConfig {
         Self {
             name: None,
             volume: 1.0,
+            auto_gain_db: None,
             start_ms: 0,
             end_ms: None,
             hotkey: None,
@@ -339,7 +344,41 @@ impl Default for SoundConfig {
     }
 }
 
+/// Where a clip stands with auto leveling.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum LevelState {
+    /// Measured: plays at its volume times the gain (in dB).
+    Leveled(f32),
+    /// Untouched and not measured yet.
+    Pending,
+    /// Adjusted by hand before auto leveling: plays at its volume only.
+    Legacy,
+}
+
+/// Rounds a gain to 0.1 dB, the precision it is stored with.
+pub fn round_gain(gain_db: f32) -> f32 {
+    (gain_db * 10.0).round() / 10.0
+}
+
 impl SoundConfig {
+    /// Without a gain, a volume of exactly `1.0` (the default; the slider writes percent / 100)
+    /// is pending, any other volume was set by hand before auto leveling.
+    pub fn level_state(&self) -> LevelState {
+        match self.auto_gain_db {
+            Some(gain_db) => LevelState::Leveled(gain_db),
+            None if self.volume == 1.0 => LevelState::Pending,
+            None => LevelState::Legacy,
+        }
+    }
+
+    /// The volume to play: the volume times the auto gain when leveled, else the volume.
+    pub fn level_volume(&self) -> f32 {
+        match self.level_state() {
+            LevelState::Leveled(gain_db) => self.volume * 10f32.powf(gain_db / 20.0),
+            LevelState::Pending | LevelState::Legacy => self.volume,
+        }
+    }
+
     /// The part of the file to play, or `None` for all of it.
     pub fn trim(&self) -> Option<Trim> {
         (self.start_ms > 0 || self.end_ms.is_some()).then_some(Trim {
@@ -502,6 +541,7 @@ mod tests {
             SoundConfig {
                 name: Some("Air horn".to_owned()),
                 volume: 0.5,
+                auto_gain_db: Some(-4.2),
                 start_ms: 250,
                 end_ms: Some(1500),
                 hotkey: "Ctrl+Shift+F13".parse().ok(),
@@ -518,6 +558,7 @@ mod tests {
                     config: SoundConfig {
                         name: Some("Air horn (end)".to_owned()),
                         volume: 0.75,
+                        auto_gain_db: None,
                         start_ms: 1500,
                         end_ms: None,
                         hotkey: "Ctrl+F14".parse().ok(),
@@ -1054,5 +1095,54 @@ mod tests {
             ..app
         };
         assert!(!target.matches(&other));
+    }
+
+    fn sound_with(auto_gain_db: Option<f32>, volume: f32) -> SoundConfig {
+        SoundConfig {
+            auto_gain_db,
+            volume,
+            ..SoundConfig::default()
+        }
+    }
+
+    #[test]
+    fn old_files_load_without_auto_gain() {
+        let sound: SoundConfig = toml::from_str("volume = 0.5").expect("valid");
+        assert_eq!(sound.auto_gain_db, None);
+        assert_eq!(sound.level_state(), LevelState::Legacy);
+    }
+
+    #[test]
+    fn auto_gain_round_trips() {
+        let text = toml::to_string(&sound_with(Some(-4.2), 1.0)).expect("serializes");
+        assert!(text.contains("auto_gain_db = -4.2"), "{text}");
+        let back: SoundConfig = toml::from_str(&text).expect("valid");
+        assert_eq!(back.auto_gain_db, Some(-4.2));
+
+        let text = toml::to_string(&sound_with(None, 1.0)).expect("serializes");
+        assert!(!text.contains("auto_gain_db"), "{text}");
+    }
+
+    #[test]
+    fn level_states() {
+        assert_eq!(sound_with(None, 1.0).level_state(), LevelState::Pending);
+        assert_eq!(sound_with(None, 0.8).level_state(), LevelState::Legacy);
+        assert_eq!(
+            sound_with(Some(3.0), 0.8).level_state(),
+            LevelState::Leveled(3.0)
+        );
+    }
+
+    #[test]
+    fn level_volume_applies_the_gain() {
+        let leveled = sound_with(Some(-6.0), 1.0).level_volume();
+        assert!((leveled - 0.501).abs() < 1e-3, "{leveled}");
+        assert_eq!(sound_with(None, 0.8).level_volume(), 0.8);
+    }
+
+    #[test]
+    fn gains_are_rounded() {
+        assert!((round_gain(-4.249) - -4.2).abs() < 1e-6);
+        assert!((round_gain(3.25) - 3.3).abs() < 1e-6);
     }
 }

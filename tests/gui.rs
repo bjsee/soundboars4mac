@@ -40,6 +40,11 @@ enum Call {
     StopAll,
     StopPreview,
     LoadWaveform(PathBuf),
+    MeasureLevel {
+        path: PathBuf,
+        clip: u32,
+        trim: Option<Trim>,
+    },
     SetCallVolume(f32),
     SetLocalVolume(f32),
     SetLocalEnabled(bool),
@@ -105,6 +110,14 @@ impl Shared {
         self.with(|world| world.calls.clone())
     }
 
+    /// The calls without the auto level measurements, which every library change asks for.
+    fn calls_without_levels(&self) -> Vec<Call> {
+        let calls = self.calls().into_iter();
+        calls
+            .filter(|call| !matches!(call, Call::MeasureLevel { .. }))
+            .collect()
+    }
+
     fn clear_calls(&self) {
         self.with(|world| world.calls.clear());
     }
@@ -124,6 +137,13 @@ impl AudioBackend for FakeAudio {
     }
     fn load_waveform(&self, path: &Path) {
         self.0.call(Call::LoadWaveform(path.to_owned()));
+    }
+    fn measure_level(&self, path: &Path, clip: u32, trim: Option<Trim>) {
+        self.0.call(Call::MeasureLevel {
+            path: path.to_owned(),
+            clip,
+            trim,
+        });
     }
     fn preload(&self, paths: Vec<PathBuf>) {
         self.0.with(|world| world.preloaded = paths);
@@ -869,7 +889,19 @@ fn folder_changes_update_tiles_and_invalidate_sounds() {
     harness.run();
 
     assert!(harness.query_by_label(&tile("Vine Boom")).is_some());
-    assert_eq!(setup.shared.calls(), [Call::Invalidate(path)]);
+    assert_eq!(
+        setup.shared.calls_without_levels(),
+        [Call::Invalidate(path.clone())]
+    );
+    assert_eq!(
+        setup.shared.calls().last(),
+        Some(&Call::MeasureLevel {
+            path,
+            clip: 0,
+            trim: None
+        }),
+        "measured again after the change"
+    );
 }
 
 /// Writes `change` of the folder's data into its folder file, as another device would.
@@ -2264,7 +2296,10 @@ fn a_downloaded_sound_opens_in_the_editor_in_its_tab() {
 
     assert!(harness.query_by_label(URL_DIALOG).is_none());
     assert!(harness.query_by_label("Edit sound – Clip.mp3").is_some());
-    assert_eq!(setup.shared.calls(), [Call::LoadWaveform(clip)]);
+    assert_eq!(
+        setup.shared.calls_without_levels(),
+        [Call::LoadWaveform(clip)]
+    );
     assert!(
         harness.query_by_label(&tile("Applause")).is_some(),
         "SFX is shown"
@@ -2973,7 +3008,10 @@ fn a_recording_is_saved_and_opens_in_the_editor() {
     report_recording(&setup, &mut harness, RecordEvent::Done(file.clone()));
     assert!(harness.query_by_label(RECORD_DIALOG).is_none());
     assert!(harness.query_by_label("Edit sound – Laugh.wav").is_some());
-    assert_eq!(setup.shared.calls(), [Call::LoadWaveform(file)]);
+    assert_eq!(
+        setup.shared.calls_without_levels(),
+        [Call::LoadWaveform(file)]
+    );
 }
 
 #[test]
@@ -3100,4 +3138,277 @@ fn a_file_that_cant_be_trashed_stays_with_its_config() {
     );
     assert!(harness.query_by_label(&tile("Airhorn")).is_some());
     assert_eq!(setup.config(), before);
+}
+
+// Auto levels. Airhorn is legacy (volume 0.5, no level); Bruh is leveled (+4.1 dB).
+
+fn setup_with_leveled_bruh() -> Setup {
+    Setup::new().with_config(|config| {
+        config.tabs[0].sounds.insert(
+            "Bruh.wav".to_owned(),
+            SoundConfig {
+                auto_gain_db: Some(4.1),
+                ..SoundConfig::default()
+            },
+        );
+    })
+}
+
+/// The engine answers the measurement of Airhorn (trimmed to 0.1-0.9 s), so it isn't in flight.
+fn deliver_airhorn_level(setup: &Setup, harness: &mut Harness<'_, AppWindows>) {
+    setup.shared.with(|world| {
+        world.engine_events.push(EngineEvent::Level {
+            path: airhorn(setup),
+            clip: 0,
+            trim: Some(Trim {
+                start_ms: 100,
+                end_ms: Some(900),
+            }),
+            gain_db: 4.1,
+        })
+    });
+    harness.run();
+}
+
+fn measure_calls(setup: &Setup, path: &Path) -> usize {
+    (setup.shared.calls().iter())
+        .filter(|call| matches!(call, Call::MeasureLevel { path: p, .. } if p == path))
+        .count()
+}
+
+#[test]
+fn legacy_clips_offer_use_auto_level_in_the_clip_menu() {
+    let setup = setup_with_leveled_bruh();
+    let mut harness = setup.start();
+
+    harness
+        .get_by_label_contains(&tile("Bruh"))
+        .click_secondary();
+    harness.run();
+    assert!(harness.query_by_label("Use auto level").is_none());
+    harness.key_press(egui::Key::Escape);
+    harness.run();
+
+    deliver_airhorn_level(&setup, &mut harness);
+    setup.shared.clear_calls();
+    tile_menu(&mut harness, "Airhorn", "Use auto level");
+    harness.run();
+
+    assert_eq!(saved_airhorn(&setup).volume, 1.0);
+    assert_eq!(measure_calls(&setup, &airhorn(&setup)), 1);
+}
+
+#[test]
+fn legacy_tiles_say_why_in_their_hover_text() {
+    let setup = setup_with_leveled_bruh();
+    let mut harness = setup.start();
+
+    harness.get_by_label_contains(&tile("Airhorn")).hover();
+    harness.run();
+    assert!(
+        harness
+            .query_by_label_contains("Not leveled: volume set by hand before auto leveling")
+            .is_some()
+    );
+    harness.get_by_label_contains(&tile("Bruh")).hover();
+    harness.run();
+    assert!(
+        harness
+            .query_by_label_contains("Auto level: +4.1 dB · Volume: 100 %")
+            .is_some()
+    );
+}
+
+#[test]
+fn the_editor_shows_the_auto_level() {
+    let setup = setup_with_leveled_bruh();
+    let mut harness = setup.start();
+
+    harness
+        .get_by_label_contains(&tile("Bruh"))
+        .click_secondary();
+    harness.run();
+    harness.get_by_label("✏ Edit…").click();
+    harness.run();
+
+    assert!(harness.query_by_label("Auto level: +4.1 dB").is_some());
+    assert!(
+        harness
+            .query_by_role_and_label(Role::Slider, "Volume offset:")
+            .is_some()
+    );
+    assert!(harness.query_by_label("Use auto level").is_none());
+}
+
+#[test]
+fn the_editor_migrates_legacy_clips_on_save() {
+    let setup = setup_with_leveled_bruh();
+    let mut harness = setup.start();
+    deliver_airhorn_level(&setup, &mut harness);
+    open_editor_with_waveform(&setup, &mut harness);
+
+    assert!(
+        harness
+            .query_by_label("Not leveled (would be +4.1 dB)")
+            .is_some()
+    );
+    assert!(
+        harness
+            .query_by_role_and_label(Role::Slider, "Volume:")
+            .is_some()
+    );
+    click_editor_button(&mut harness, "Use auto level");
+    assert!(harness.query_by_label("Use auto level").is_none());
+    assert!(
+        harness
+            .query_by_role_and_label(Role::Slider, "Volume offset:")
+            .is_some()
+    );
+    click_editor_button(&mut harness, "Cancel");
+    assert_eq!(saved_airhorn(&setup).volume, 0.5);
+
+    open_editor_with_waveform(&setup, &mut harness);
+    click_editor_button(&mut harness, "Use auto level");
+    assert!(
+        harness
+            .query_by_label("Auto level: +4.1 dB once saved")
+            .is_some()
+    );
+    harness
+        .get_by_role_and_label(Role::Slider, "Volume offset:")
+        .set_value_accesskit(80.0);
+    harness.run();
+    assert!(
+        harness
+            .query_by_role_and_label(Role::Slider, "Volume offset:")
+            .is_some(),
+        "still an offset"
+    );
+    assert!(harness.query_by_label("Use auto level").is_none());
+    setup.shared.clear_calls();
+    click_editor_button(&mut harness, "Save");
+    assert_eq!(saved_airhorn(&setup).volume, 0.8);
+    assert_eq!(measure_calls(&setup, &airhorn(&setup)), 1);
+
+    harness.get_by_label_contains(&tile("Airhorn")).hover();
+    harness.run();
+    assert!(
+        harness.query_by_label_contains("Not leveled").is_none(),
+        "awaiting its level"
+    );
+    deliver_airhorn_level(&setup, &mut harness);
+    assert_eq!(saved_airhorn(&setup).auto_gain_db, Some(4.1));
+    assert_eq!(saved_airhorn(&setup).volume, 0.8);
+}
+
+// Migrating a whole tab.
+
+const LEVEL_ALL_ITEM: &str = "Use auto level for all marked sounds…";
+const LEVEL_ALL_DIALOG: &str = "Use auto level";
+
+/// Memes: Airhorn (0.5) and Bruh (0.7) are legacy; SFX's Applause is leveled with a volume offset.
+fn setup_with_two_legacy_clips() -> Setup {
+    Setup::new().with_config(|config| {
+        config.tabs[0].sounds.insert(
+            "Bruh.wav".to_owned(),
+            SoundConfig {
+                volume: 0.7,
+                ..SoundConfig::default()
+            },
+        );
+        config.tabs[1].sounds.insert(
+            "Applause.wav".to_owned(),
+            SoundConfig {
+                volume: 0.8,
+                auto_gain_db: Some(2.0),
+                ..SoundConfig::default()
+            },
+        );
+    })
+}
+
+/// The window's title; its "Use auto level" button has the same label, so there may be two.
+fn level_all_open(harness: &Harness<'_, AppWindows>) -> bool {
+    harness.query_all_by_label(LEVEL_ALL_DIALOG).count() > 0
+}
+
+fn open_level_all(harness: &mut Harness<'_, AppWindows>, tab: &str) {
+    harness.get_by_label(tab).click_secondary();
+    harness.run();
+    harness.get_by_label(LEVEL_ALL_ITEM).click();
+    harness.run();
+}
+
+#[test]
+fn levelling_a_tab_asks_first() {
+    let setup = setup_with_two_legacy_clips();
+    let mut harness = setup.start();
+
+    open_level_all(&mut harness, "Memes");
+    assert!(level_all_open(&harness));
+    assert!(
+        harness
+            .query_by_label("Use auto level for 2 sounds in “Memes”?")
+            .is_some()
+    );
+    harness
+        .get_by_role_and_label(Role::Button, "Cancel")
+        .click();
+    harness.run();
+    assert!(!level_all_open(&harness));
+    assert_eq!(saved_airhorn(&setup).volume, 0.5);
+    assert_eq!(setup.config().tabs[0].sounds["Bruh.wav"].volume, 0.7);
+
+    open_level_all(&mut harness, "Memes");
+    harness
+        .get_by_role_and_label(Role::Button, "Use auto level")
+        .click();
+    harness.run();
+
+    assert!(!level_all_open(&harness));
+    let config = setup.config();
+    assert_eq!(config.tabs[0].sounds["Airhorn.wav"].volume, 1.0);
+    assert_eq!(config.tabs[0].sounds["Bruh.wav"].volume, 1.0);
+    assert_eq!(config.tabs[1].sounds["Applause.wav"].volume, 0.8);
+}
+
+#[test]
+fn the_tab_menu_item_is_disabled_without_marked_sounds() {
+    let setup = setup_with_two_legacy_clips();
+    let mut harness = setup.start();
+
+    harness.get_by_label("SFX").click_secondary();
+    harness.run();
+
+    assert!(
+        harness
+            .get_by_label(LEVEL_ALL_ITEM)
+            .accesskit_node()
+            .is_disabled()
+    );
+}
+
+#[test]
+fn removing_the_tab_closes_the_level_all_dialog() {
+    let setup = setup_with_two_legacy_clips();
+    let mut harness = setup.start();
+
+    open_level_all(&mut harness, "Memes");
+    assert!(level_all_open(&harness));
+    // The window covers the tabs: move it away.
+    let (from, to) = (egui::pos2(300.0, 24.0), egui::pos2(300.0, 400.0));
+    harness.hover_at(from);
+    harness.run();
+    harness.drag_at(from);
+    harness.run();
+    harness.hover_at(to);
+    harness.run();
+    harness.drop_at(to);
+    harness.run();
+    harness.get_by_label("SFX").click_secondary();
+    harness.run();
+    harness.get_by_label("Remove tab").click();
+    harness.run();
+
+    assert!(!level_all_open(&harness));
 }

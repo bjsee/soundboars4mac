@@ -6,10 +6,11 @@ use std::time::{Duration, Instant};
 
 use crate::audio::{Destination, PlayRequest, Playing, Trim, Waveform};
 use crate::color::TileColor;
-use crate::config::SoundConfig;
+use crate::config::{LevelState, SoundConfig};
 use crate::hotkeys::Hotkey;
 use crate::midi::MidiBinding;
 
+use super::AppState;
 use super::clips::{self, ClipId};
 
 /// The shortest trimmed sound the handles allow.
@@ -23,6 +24,8 @@ pub enum EditorAction {
     /// The name field got the keyboard focus that [`SoundEditor::focus_name`] asked for.
     NameFocused,
     Volume(f32),
+    /// Resets the edited volume to 100 % so the saved clip is leveled automatically.
+    UseAutoLevel,
     /// The tile's color; `None` is the theme's default.
     Color(Option<TileColor>),
     Start(u64),
@@ -99,6 +102,11 @@ pub struct SoundEditor {
     pub midi: Option<MidiBinding>,
     pub midi_any_device: bool,
     pub color: Option<TileColor>,
+    /// The clip's auto level when the editor was opened; previews play with it.
+    pub saved_gain_db: Option<f32>,
+    /// "Use auto level" was chosen: the volume is an offset to the auto level from now on, and
+    /// saving gets the clip leveled whatever its volume.
+    pub use_auto_level: bool,
 }
 
 impl SoundEditor {
@@ -129,7 +137,16 @@ impl SoundEditor {
             midi: saved.midi.clone(),
             midi_any_device: saved.midi.as_ref().is_some_and(|midi| midi.port.is_none()),
             color: saved.color,
+            saved_gain_db: saved.auto_gain_db,
+            use_auto_level: false,
         }
+    }
+
+    /// Whether the edited clip has a hand-set volume and no auto level: it's legacy (see
+    /// [`AppState::level_state`]) and "Use auto level" wasn't chosen. The edited volume doesn't
+    /// matter: moving the slider never turns a clip legacy or back.
+    pub fn is_legacy(&self, state: &AppState) -> bool {
+        !self.use_auto_level && state.level_state(&self.clip) == LevelState::Legacy
     }
 
     /// Takes in the waveform (or why there is none) and fits the trim into the sound's length.
@@ -169,6 +186,10 @@ impl SoundEditor {
             EditorAction::Name(name) => self.name = name,
             EditorAction::NameFocused => self.focus_name = false,
             EditorAction::Volume(volume) => self.volume = volume.max(0.0),
+            EditorAction::UseAutoLevel => {
+                self.volume = 1.0;
+                self.use_auto_level = true;
+            }
             EditorAction::Color(color) => self.color = color,
             EditorAction::Start(ms) => self.set_start(ms),
             EditorAction::End(ms) => self.set_end(ms),
@@ -208,14 +229,19 @@ impl SoundEditor {
         }
     }
 
-    /// Plays the edited trim and volume locally only; remembers where it starts.
-    pub fn preview_request(&mut self) -> PlayRequest {
+    /// Plays the edited trim and volume locally only; remembers where it starts. The volume is
+    /// leveled with the stored level, or after "Use auto level" with `measured_gain_db` (the
+    /// clip's level measured for display, see [`AppState::measured_level`]).
+    pub fn preview_request(&mut self, measured_gain_db: Option<f32>) -> PlayRequest {
         self.preview_start_ms = self.start_ms;
+        let unsaved_gain_db = measured_gain_db.filter(|_| self.use_auto_level);
+        let gain = (self.saved_gain_db.or(unsaved_gain_db))
+            .map_or(1.0, |gain_db| 10f32.powf(gain_db / 20.0));
         PlayRequest {
             path: self.clip.path.clone(),
             clip: self.clip.clip,
             trim: self.trim(),
-            volume: self.volume,
+            volume: self.volume * gain,
             destination: Destination::Preview,
         }
     }
@@ -369,6 +395,92 @@ mod tests {
     }
 
     #[test]
+    fn previews_use_the_stored_level() {
+        let saved = SoundConfig {
+            auto_gain_db: Some(-6.0),
+            ..SoundConfig::default()
+        };
+        let mut leveled = SoundEditor::open(&ClipId::file("/sounds/Air horn.mp3"), &saved);
+        let volume = leveled.preview_request(None).volume;
+        assert!((volume - 0.501).abs() < 1e-3, "{volume}");
+
+        let mut unleveled = editor(0, None);
+        assert_eq!(unleveled.preview_request(None).volume, 0.5);
+    }
+
+    /// An app state whose `Airhorn.wav` is legacy (volume 0.5, no level).
+    fn legacy_airhorn() -> (tempfile::TempDir, AppState, ClipId) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        std::fs::write(dir.path().join("Airhorn.wav"), b"").expect("write");
+        let mut tab = crate::config::TabConfig::for_folder(dir.path().to_owned());
+        let legacy = SoundConfig {
+            volume: 0.5,
+            ..SoundConfig::default()
+        };
+        tab.sounds.insert("Airhorn.wav".to_owned(), legacy);
+        let state = AppState::new(crate::config::Config {
+            tabs: vec![tab],
+            ..crate::config::Config::default()
+        });
+        let clip = ClipId::file(dir.path().join("Airhorn.wav"));
+        (dir, state, clip)
+    }
+
+    #[test]
+    fn legacy_clips_stay_legacy_whatever_their_edited_volume() {
+        let (_dir, state, clip) = legacy_airhorn();
+        let config = state.sound_config(&clip).expect("exists");
+        let mut editor = SoundEditor::open(&clip, &config);
+        assert!(editor.is_legacy(&state));
+        editor.apply(EditorAction::Volume(1.0));
+        assert!(editor.is_legacy(&state), "until saved");
+
+        let leveled = SoundConfig {
+            volume: 0.5,
+            auto_gain_db: Some(-2.0),
+            ..SoundConfig::default()
+        };
+        let other = ClipId::file("/sounds/Leveled.wav");
+        assert!(!SoundEditor::open(&other, &leveled).is_legacy(&state));
+    }
+
+    #[test]
+    fn use_auto_level_resets_the_volume_for_good() {
+        let (_dir, state, clip) = legacy_airhorn();
+        let config = state.sound_config(&clip).expect("exists");
+        let mut editor = SoundEditor::open(&clip, &config);
+        editor.apply(EditorAction::UseAutoLevel);
+        assert!(editor.use_auto_level);
+        assert_eq!(editor.volume, 1.0);
+        assert!(!editor.is_legacy(&state));
+
+        editor.apply(EditorAction::Volume(0.8));
+        assert!(!editor.is_legacy(&state), "the volume is an offset now");
+        assert_eq!(saved(&editor).volume, 0.8);
+    }
+
+    #[test]
+    fn previews_after_use_auto_level_play_with_the_measured_level() {
+        let mut editor = editor(0, None);
+        assert_eq!(editor.preview_request(Some(-6.0)).volume, 0.5, "legacy");
+        editor.apply(EditorAction::UseAutoLevel);
+        let volume = editor.preview_request(Some(-6.0)).volume;
+        assert!((volume - 0.501).abs() < 1e-3, "{volume}");
+        assert_eq!(editor.preview_request(None).volume, 1.0, "not measured");
+    }
+
+    #[test]
+    fn saving_leaves_the_auto_level_alone() {
+        let editor = editor(0, None);
+        let mut config = SoundConfig {
+            auto_gain_db: Some(-4.2),
+            ..SoundConfig::default()
+        };
+        editor.apply_to(&mut config);
+        assert_eq!(config.auto_gain_db, Some(-4.2));
+    }
+
+    #[test]
     fn opens_with_the_saved_values_and_the_file_name() {
         let saved = SoundConfig {
             volume: 0.5,
@@ -426,7 +538,7 @@ mod tests {
         assert_eq!(saved(&editor).name, None);
         editor.apply(EditorAction::Name("Air horn".to_owned()));
         assert_eq!(saved(&editor).name.as_deref(), Some("Air horn"));
-        assert_eq!(editor.preview_request().clip, 1);
+        assert_eq!(editor.preview_request(None).clip, 1);
     }
 
     #[test]
@@ -567,7 +679,7 @@ mod tests {
     fn previews_play_the_edited_trim_locally() {
         let mut editor = editor(300, Some(1_200));
         editor.apply(EditorAction::Volume(0.25));
-        let request = editor.preview_request();
+        let request = editor.preview_request(None);
         assert_eq!(request.destination, Destination::Preview);
         assert_eq!(request.volume, 0.25);
         assert_eq!(
@@ -579,13 +691,13 @@ mod tests {
         );
         assert_eq!(editor.preview_start_ms, 300);
         editor.apply(EditorAction::Reset);
-        assert_eq!(editor.preview_request().trim, None);
+        assert_eq!(editor.preview_request(None).trim, None);
     }
 
     #[test]
     fn the_playhead_moves_from_where_the_preview_started() {
         let mut editor = editor(300, Some(1_200));
-        editor.preview_request();
+        editor.preview_request(None);
         editor.apply(EditorAction::Start(500));
         let started_at = Instant::now();
         let preview = Playing {

@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::thread;
 
-use crate::audio::{AudioEngine, EngineEvent, PlayHandle, PlayRequest, Playing, Retrigger};
+use crate::audio::{AudioEngine, EngineEvent, PlayHandle, PlayRequest, Playing, Retrigger, Trim};
 use crate::hotkeys::{self, BackendKind, EventSink, HotkeyBackend};
 
 /// What the UI needs from [`AudioEngine`]. Every call returns right away.
@@ -14,6 +14,7 @@ pub trait AudioBackend: Send {
     fn stop_all(&self);
     fn stop_preview(&self);
     fn load_waveform(&self, path: &Path);
+    fn measure_level(&self, path: &Path, clip: u32, trim: Option<Trim>);
     /// Keeps the sounds at `paths` decoded in memory (see [`AudioEngine::preload`]).
     fn preload(&self, paths: Vec<PathBuf>);
     fn set_call_volume(&self, volume: f32);
@@ -62,6 +63,9 @@ impl AudioBackend for AudioEngine {
 
     fn load_waveform(&self, path: &Path) {
         AudioEngine::load_waveform(self, path);
+    }
+    fn measure_level(&self, path: &Path, clip: u32, trim: Option<Trim>) {
+        AudioEngine::measure_level(self, path, clip, trim);
     }
 
     fn preload(&self, paths: Vec<PathBuf>) {

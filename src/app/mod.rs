@@ -9,6 +9,7 @@ mod clips;
 mod colors;
 mod delete;
 mod hotkeys;
+mod level;
 mod midi;
 mod order;
 mod recording;
@@ -46,6 +47,7 @@ pub use category_dialog::{CategoryDialog, CategoryDialogAction};
 pub use clips::ClipId;
 pub use delete::{DeleteAction, DeleteDialog};
 pub use hotkeys::STOP_ALL_ID;
+pub use level::{LevelAllAction, LevelAllDialog};
 pub use midi::{LearnTarget, MidiAction, MidiState};
 pub use recording::{RecordAction, RecordDialog, RecordStatus, record_sources};
 pub use rename::{Rename, RenameAction};
@@ -97,6 +99,11 @@ pub enum Action {
     /// Adds a clip of the same file, copying this one's name, volume and trim (not its
     /// triggers), and opens it in the "Edit sound" window to rename and trim it.
     DuplicateClip(ClipId),
+    /// Resets a legacy clip's volume to 100 % so it's leveled automatically.
+    UseAutoLevel(ClipId),
+    /// Opens the "Use auto level" window for this tab.
+    AskLevelAll(usize),
+    LevelAll(LevelAllAction),
     /// Opens the "Delete sound" window for this clip.
     DeleteClip(ClipId),
     Delete(DeleteAction),
@@ -367,6 +374,10 @@ impl App {
             Action::RenameSound(clip) => self.rename_sound(&clip),
             Action::Rename(action) => self.rename_action(action),
             Action::DuplicateClip(clip) => self.duplicate_clip(&clip),
+            Action::UseAutoLevel(clip) => self.unsaved |= self.state.use_auto_level(&clip),
+            Action::AskLevelAll(tab) => self.state.level_all = Some(LevelAllDialog { tab }),
+            Action::LevelAll(LevelAllAction::Confirm) => self.level_all_confirmed(),
+            Action::LevelAll(LevelAllAction::Close) => self.state.level_all = None,
             Action::DeleteClip(clip) => self.state.delete = Some(DeleteDialog { clip }),
             Action::Delete(DeleteAction::Confirm) => self.delete_confirmed(),
             Action::Delete(DeleteAction::Close) => self.state.delete = None,
@@ -414,6 +425,18 @@ impl App {
         }
         self.sync_hotkeys();
         self.sync_triggers();
+        self.request_levels();
+    }
+
+    /// Asks the audio engine to measure the clips whose auto level isn't known (see
+    /// [`AppState::level_requests`]).
+    fn request_levels(&mut self) {
+        if self.audio.is_none() {
+            return;
+        }
+        for (clip, trim) in self.state.level_requests() {
+            self.with_audio(|audio| audio.measure_level(&clip.path, clip.clip, trim));
+        }
     }
 
     /// Tells the `triggers` thread what hotkeys and MIDI triggers do now. Cheap enough to do after
@@ -465,6 +488,19 @@ impl App {
                 self.show_error(format!("Could not play {}: {error}", path.display()));
             }
             EngineEvent::Started(_) | EngineEvent::Finished { .. } => {}
+            EngineEvent::Level {
+                path,
+                clip,
+                trim,
+                gain_db,
+            } => {
+                let clip = ClipId::new(path, clip);
+                self.unsaved |= self.state.level_measured(&clip, trim, gain_db);
+            }
+            EngineEvent::LevelFailed { path, clip, trim } => {
+                self.state
+                    .level_measure_failed(&ClipId::new(path, clip), trim);
+            }
             EngineEvent::Waveform { path, waveform } => self.waveform_loaded(&path, waveform),
         }
     }
@@ -633,6 +669,14 @@ impl App {
         }
     }
 
+    /// Resets every legacy clip of the tab the "Use auto level" window asked about.
+    fn level_all_confirmed(&mut self) {
+        let Some(LevelAllDialog { tab }) = self.state.level_all.take() else {
+            return;
+        };
+        self.unsaved |= self.state.use_auto_level_for_tab(tab);
+    }
+
     /// Deletes the clip the "Delete sound" window asked about: only the clip if its file has
     /// more, else the file (to the trash) with it.
     fn delete_confirmed(&mut self) {
@@ -678,12 +722,14 @@ impl App {
     }
 
     fn editor_action(&mut self, action: EditorAction) {
+        let measured_gain_db =
+            (self.state.editor.as_ref()).and_then(|editor| self.state.measured_level(&editor.clip));
         let Some(editor) = &mut self.state.editor else {
             return;
         };
         match action {
             EditorAction::Preview => {
-                let request = editor.preview_request();
+                let request = editor.preview_request(measured_gain_db);
                 self.with_audio(|audio| audio.play(request));
             }
             EditorAction::StopPreview => self.with_audio(|audio| audio.stop_preview()),
@@ -734,6 +780,9 @@ impl App {
         if let Some(config) = self.state.sound_config_mut(&editor.clip) {
             editor.apply_to(config);
             self.unsaved = true;
+            if editor.use_auto_level && config.auto_gain_db.is_none() {
+                self.state.await_level(&editor.clip);
+            }
         }
         if let Some(editor) = &mut self.state.editor {
             // Saved, so the duplicate stays.
@@ -819,6 +868,7 @@ impl App {
                     durations.forget(&path);
                 }
                 self.with_audio(|audio| audio.invalidate(&path));
+                self.state.forget_levels(&path);
                 self.library_changed();
             }
         }
@@ -838,6 +888,7 @@ impl App {
                 folder.apply_to(&mut self.state.config.tabs[tab]);
                 self.sync_hotkeys();
                 self.sync_triggers();
+                self.request_levels();
             }
             Ok(None) => {}
             Err(error) => self.show_error(error.to_string()),
@@ -930,6 +981,7 @@ impl App {
         self.state.library.remove(tab);
         // It names its tab by index.
         self.state.category_dialog = None;
+        self.state.level_all = None;
         self.record_tab_removed(tab);
         self.watcher.unwatch(&removed.path);
         self.library_changed();
@@ -966,13 +1018,14 @@ impl App {
         }
     }
 
-    /// Follows a change of the library's sounds: measures the new ones and keeps exactly the
-    /// listed ones decoded, so they play right away.
+    /// Follows a change of the library's sounds: measures the new ones (lengths and auto
+    /// levels) and keeps exactly the listed ones decoded, so they play right away.
     fn library_changed(&mut self) {
         self.measure_sounds();
         let sounds = self.state.library.folders().iter().flat_map(|f| &f.sounds);
         let paths = sounds.map(|sound| sound.path.clone()).collect();
         self.with_audio(|audio| audio.preload(paths));
+        self.request_levels();
     }
 
     /// Starts measuring the sounds whose length isn't known yet (each sound only once).

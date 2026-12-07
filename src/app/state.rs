@@ -13,6 +13,7 @@ use super::categories::Pane;
 use super::category_dialog::CategoryDialog;
 use super::clips::{ClipId, default_name, file_stem};
 use super::delete::DeleteDialog;
+use super::level::{LevelAllDialog, Levels};
 use super::midi::MidiState;
 use super::recording::RecordDialog;
 use super::rename::Rename;
@@ -43,6 +44,8 @@ pub struct AppState {
     pub rename: Option<Rename>,
     /// The "New category"/"Rename category" window, while open.
     pub category_dialog: Option<CategoryDialog>,
+    /// The "Use auto level" window for a tab, while open.
+    pub level_all: Option<LevelAllDialog>,
     /// What the two-pane layout shows, per tab folder (see [`Self::pane`]).
     pub panes: HashMap<PathBuf, Pane>,
     /// What the running hotkey backend can do.
@@ -62,6 +65,8 @@ pub struct AppState {
     pub record: Option<RecordDialog>,
     /// The input devices one can record from.
     pub input_devices: Vec<Source>,
+    /// The clips' auto level measurements (see [`Self::level_requests`]).
+    pub(super) levels: Levels,
 }
 
 impl AppState {
@@ -81,6 +86,7 @@ impl AppState {
             editor: None,
             rename: None,
             category_dialog: None,
+            level_all: None,
             panes: HashMap::new(),
             hotkey_capabilities: Capabilities::default(),
             default_hotkey_backend: BackendKind::default_for_session(),
@@ -91,6 +97,7 @@ impl AppState {
             delete: None,
             record: None,
             input_devices: Vec::new(),
+            levels: Levels::default(),
         }
     }
 
@@ -127,14 +134,14 @@ impl AppState {
             .unwrap_or_else(|| default_name(&file_stem(&clip.path), clip.clip))
     }
 
-    /// Plays the clip with its volume and trim from the config.
+    /// Plays the clip with its trim from the config, at its volume times its auto level.
     pub fn play_request(&self, clip: &ClipId) -> Option<PlayRequest> {
         let meta = self.sound_config(clip)?;
         Some(PlayRequest {
             path: clip.path.clone(),
             clip: clip.clip,
             trim: meta.trim(),
-            volume: meta.volume,
+            volume: meta.level_volume(),
             destination: Destination::Everywhere,
         })
     }
@@ -455,6 +462,20 @@ mod tests {
             })
         );
         assert_eq!(f.state.play_request(&ClipId::file("/gone.wav")), None);
+    }
+
+    #[test]
+    fn plays_use_the_auto_level() {
+        let mut f = fixture();
+        let [airhorn, bruh] = [0, 1].map(|index| f.state.visible_clips()[index].clone());
+        f.state
+            .sound_config_mut(&bruh)
+            .expect("in a tab")
+            .auto_gain_db = Some(-6.0);
+        let volume = f.state.play_request(&bruh).expect("plays").volume;
+        assert!((volume - 0.501).abs() < 1e-3, "{volume}");
+        let legacy = f.state.play_request(&airhorn).expect("plays").volume;
+        assert_eq!(legacy, 0.5);
     }
 
     #[test]
