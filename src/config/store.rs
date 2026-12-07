@@ -85,6 +85,7 @@ impl ConfigStore {
             settings: file.settings,
             target: file.target,
             tabs,
+            device: file.device,
         };
         (config, errors)
     }

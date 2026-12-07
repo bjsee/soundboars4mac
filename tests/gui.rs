@@ -11,7 +11,7 @@ use eframe::egui::{Key, Modifiers, PointerButton, Pos2, Vec2, ViewportEvent, Vie
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
 use soundboars::app::{
-    App, AppWindows, AudioBackend, FolderPicker, HotkeyBackends, Player, Services,
+    App, AppWindows, AudioBackend, ClipId, FolderPicker, HotkeyBackends, Player, Services,
     VIRTUAL_MIC_LABEL,
 };
 use soundboars::audio::{
@@ -32,6 +32,7 @@ use soundboars::library::watch::{FolderEvent, FolderWatcher};
 use soundboars::midi::{
     Connection, MidiBinding, MidiControl, MidiDevice, MidiError, MidiInput, MidiPort, OnMessage,
 };
+use soundboars::plays::format::{FileHash, PlayRecord, format_line};
 use soundboars::record::{RecordEvent, RecordSource, Recorder};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1239,10 +1240,12 @@ fn a_duplicated_clip_is_trimmed_on_its_own_and_plays_its_own_part() {
     // Its name is the default name of the file's second clip, so it isn't stored.
     assert!(harness.query_by_label(&tile("Airhorn (2)")).is_some());
     let saved = saved_airhorn(&setup);
+    let id = saved.clips.first().map(|clip| clip.id).unwrap_or_default();
+    assert_ne!(id, 0);
     assert_eq!(
         saved.clips,
         [ClipConfig {
-            id: 1,
+            id,
             config: SoundConfig {
                 name: None,
                 volume: 0.5,
@@ -1266,7 +1269,7 @@ fn a_duplicated_clip_is_trimmed_on_its_own_and_plays_its_own_part() {
     );
     assert_eq!(
         click_tile(&setup, &mut harness, "Airhorn (2)"),
-        [airhorn_clip(&setup, 1, 500)]
+        [airhorn_clip(&setup, id, 500)]
     );
 }
 
@@ -3116,8 +3119,10 @@ fn deleting_a_files_own_clip_keeps_the_file_for_its_copies() {
     assert!(harness.query_by_label(&tile("Airhorn")).is_none());
     assert!(harness.query_by_label_contains("Intro\n").is_some());
     let airhorn = saved_airhorn(&setup);
-    assert_eq!(airhorn.name.as_deref(), Some("Intro"));
-    assert!(airhorn.clips.is_empty());
+    assert!(airhorn.own_clip_deleted);
+    let ids: Vec<u32> = airhorn.clips.iter().map(|clip| clip.id).collect();
+    assert_eq!(ids, [1], "the other clip keeps its id");
+    assert_eq!(airhorn.clips[0].config.name.as_deref(), Some("Intro"));
 }
 
 #[test]
@@ -3411,4 +3416,148 @@ fn removing_the_tab_closes_the_level_all_dialog() {
     harness.run();
 
     assert!(!level_all_open(&harness));
+}
+/// The Memes sounds with content of their own (the fixture's files are all empty, so they would
+/// share their plays).
+fn with_distinct_sounds(setup: Setup) -> Setup {
+    for name in ["Airhorn.wav", "Bruh.wav"] {
+        fs::write(setup.folder("Memes").join(name), name).expect("write");
+    }
+    setup
+}
+
+fn memes_play_count(harness: &Harness<'_, AppWindows>, setup: &Setup, name: &str) -> usize {
+    let clip = ClipId::file(setup.folder("Memes").join(format!("{name}.wav")));
+    harness.state().lock().state().play_count(&clip)
+}
+
+/// This device's play log in the Memes folder.
+fn own_log(setup: &Setup) -> PathBuf {
+    let device = setup.config().device.expect("a device id");
+    setup
+        .folder("Memes")
+        .join(format!(".soundboars-plays-{}.log", device.id))
+}
+
+fn play_lines(name: &str, count: usize) -> String {
+    let record = PlayRecord {
+        at: "2026-12-01T10:00:00Z".parse().expect("timestamp"),
+        hash: FileHash::of(name.as_bytes()),
+        clip: 0,
+    };
+    format_line(&record, name).repeat(count)
+}
+
+#[test]
+fn clicking_a_tile_counts_a_play_in_this_devices_log() {
+    let setup = with_distinct_sounds(Setup::new());
+    let mut harness = setup.start();
+
+    click_tile(&setup, &mut harness, "Airhorn");
+    click_tile(&setup, &mut harness, "Airhorn");
+
+    run_until(&mut harness, "two plays", |harness| {
+        memes_play_count(harness, &setup, "Airhorn") == 2
+    });
+    assert_eq!(memes_play_count(&harness, &setup, "Bruh"), 0);
+    let text = fs::read_to_string(own_log(&setup)).expect("written");
+    assert_eq!(text.lines().count(), 2, "{text}");
+}
+
+#[test]
+fn plays_of_other_devices_count_and_follow_their_log() {
+    let setup = with_distinct_sounds(Setup::new());
+    let theirs = setup.folder("Memes").join(".soundboars-plays-00000001.log");
+    fs::write(&theirs, play_lines("Airhorn.wav", 3)).expect("write");
+    let mut harness = setup.start();
+    run_until(&mut harness, "their plays", |harness| {
+        memes_play_count(harness, &setup, "Airhorn") == 3
+    });
+
+    fs::write(&theirs, play_lines("Airhorn.wav", 4)).expect("write");
+    let event = FolderEvent::Contents(theirs);
+    setup.shared.with(|world| world.folder_events.push(event));
+
+    run_until(&mut harness, "their new play", |harness| {
+        memes_play_count(harness, &setup, "Airhorn") == 4
+    });
+}
+
+#[test]
+fn writing_the_play_log_doesnt_rescan_the_library() {
+    let setup = with_distinct_sounds(Setup::new());
+    let mut harness = setup.start();
+    click_tile(&setup, &mut harness, "Airhorn");
+    run_until(&mut harness, "the play", |harness| {
+        memes_play_count(harness, &setup, "Airhorn") == 1
+    });
+    setup.shared.clear_calls();
+
+    let log = own_log(&setup);
+    setup.shared.with(|world| {
+        world.folder_events.push(FolderEvent::Listing(log.clone()));
+        world.folder_events.push(FolderEvent::Contents(log));
+    });
+    harness.run();
+
+    assert_eq!(setup.shared.calls(), []);
+    assert_eq!(memes_play_count(&harness, &setup, "Airhorn"), 1);
+}
+
+#[test]
+fn previews_dont_count() {
+    let setup = with_distinct_sounds(Setup::new());
+    let mut harness = setup.start();
+    open_editor_with_waveform(&setup, &mut harness);
+    click_editor_button(&mut harness, "▶ Preview");
+    std::thread::sleep(Duration::from_millis(100));
+    harness.run();
+    assert_eq!(memes_play_count(&harness, &setup, "Airhorn"), 0);
+    assert!(setup.config().device.is_some());
+    assert!(!own_log(&setup).exists());
+}
+/// Starts with 3 plays of Airhorn from another device, once they're counted.
+fn start_with_airhorn_played(setup: &Setup) -> Harness<'static, AppWindows> {
+    let theirs = setup.folder("Memes").join(".soundboars-plays-00000001.log");
+    fs::write(theirs, play_lines("Airhorn.wav", 3)).expect("write");
+    let mut harness = setup.start();
+    run_until(&mut harness, "their plays", |harness| {
+        memes_play_count(harness, setup, "Airhorn") == 3
+    });
+    harness
+}
+
+#[test]
+fn play_counts_are_hidden_by_default() {
+    let setup = with_distinct_sounds(Setup::new());
+    let harness = start_with_airhorn_played(&setup);
+    assert!(harness.query_by_label(&tile("Airhorn")).is_some());
+}
+
+#[test]
+fn the_settings_show_play_counts_on_tiles() {
+    let setup = with_distinct_sounds(Setup::new());
+    let mut harness = start_with_airhorn_played(&setup);
+
+    harness.get_by_label("⚙ Settings").click();
+    harness.run();
+    harness.get_by_label("Show play counts").click();
+    harness.run();
+
+    assert!(harness.query_by_label("Airhorn\nWAV · ▶ 3").is_some());
+    assert!(
+        harness.query_by_label(&tile("Bruh")).is_some(),
+        "never played"
+    );
+    assert!(setup.config().settings.show_play_counts);
+}
+
+#[test]
+fn the_list_shows_play_counts_too() {
+    let setup = with_distinct_sounds(Setup::new()).with_config(|config| {
+        config.settings.show_play_counts = true;
+        config.settings.board_display = BoardDisplay::List;
+    });
+    let harness = start_with_airhorn_played(&setup);
+    assert!(harness.query_by_label("Airhorn\nWAV · ▶ 3").is_some());
 }

@@ -15,8 +15,8 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    CategoryConfig, ClipKey, Config, Injection, SavedTarget, Settings, SoundConfig, TabConfig,
-    deserialize_categories, is_false,
+    CategoryConfig, ClipKey, Config, DeviceConfig, Injection, SavedTarget, Settings, SoundConfig,
+    TabConfig, deserialize_categories, is_false,
 };
 
 /// The name of a tab's folder file.
@@ -30,6 +30,7 @@ pub struct ConfigFile {
     pub settings: Settings,
     pub target: Option<SavedTarget>,
     pub tabs: Vec<TabFile>,
+    pub device: Option<DeviceConfig>,
 }
 
 /// A tab in `config.toml`.
@@ -193,6 +194,7 @@ impl ConfigFile {
             tabs: (config.tabs.iter())
                 .map(|tab| TabFile::of(tab, unsynced(tab)))
                 .collect(),
+            device: config.device.clone(),
         }
     }
 }

@@ -126,18 +126,6 @@ impl AppState {
     }
 
     /// Removes a deleted clip from its tab's saved order.
-    /// Puts `to` where `from` is in its tab's order (both clips of the same file).
-    pub(super) fn rename_in_order(&mut self, from: &ClipId, to: &ClipId) {
-        let (Some((tab, old)), Some((_, new))) = (self.clip_key(from), self.clip_key(to)) else {
-            return;
-        };
-        if let Some(config) = self.config.tabs.get_mut(tab) {
-            for entry in config.order.iter_mut().filter(|entry| **entry == old) {
-                *entry = new.clone();
-            }
-        }
-    }
-
     pub(super) fn forget_order(&mut self, clip: &ClipId) {
         let Some((tab, key)) = self.clip_key(clip) else {
             return;

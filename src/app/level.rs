@@ -715,7 +715,7 @@ mod tests {
         let mut f = fixture();
         f.requested();
         let config = f.config(&f.legacy());
-        let mut editor = SoundEditor::open(&f.legacy(), &config);
+        let mut editor = SoundEditor::open(&f.legacy(), &config, f.state.default_name(&f.legacy()));
         assert_eq!(f.state.editor_level_label(&editor), "Not leveled");
         editor.apply(EditorAction::UseAutoLevel);
         assert_eq!(
@@ -842,6 +842,7 @@ mod tests {
         f.state.editor = Some(crate::app::sound_editor::SoundEditor::open(
             &f.airhorn(),
             &config,
+            "Airhorn".to_owned(),
         ));
         assert!(f.state.level_measured(&f.airhorn(), None, -4.249));
         let editor = f.state.editor.as_ref().expect("open");

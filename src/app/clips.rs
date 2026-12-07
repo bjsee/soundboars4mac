@@ -5,6 +5,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::config::{ClipConfig, SoundConfig};
+use crate::plays::device::random_u32;
 
 use super::AppState;
 
@@ -30,12 +31,12 @@ impl ClipId {
     }
 }
 
-/// The name a clip shows without a name of its own: the file name without extension, and for
-/// more clips of the file also their number, e.g. `Airhorn (2)` for clip 1.
-pub fn default_name(file_stem: &str, clip: u32) -> String {
-    match clip {
+/// The name a clip shows without a name of its own: the file name without extension, numbered by
+/// the clip's position among the file's clips, e.g. `Airhorn (2)` for the second.
+pub fn default_name(file_stem: &str, position: usize) -> String {
+    match position {
         0 => file_stem.to_owned(),
-        clip => format!("{file_stem} ({})", u64::from(clip) + 1),
+        position => format!("{file_stem} ({})", position + 1),
     }
 }
 
@@ -65,10 +66,18 @@ fn numbered_name(name: &str, taken: &[String]) -> String {
 impl AppState {
     /// The clips of the sound file at `path` in id order, starting with its own.
     pub fn clips_of(&self, path: &Path) -> Vec<ClipId> {
-        let Some(config) = self.sound_config(&ClipId::file(path)) else {
+        let Some((tab, sound)) = self.library.find(path) else {
             return Vec::new();
         };
-        let ids = config.with_clips().map(|(clip, _)| clip);
+        let Some(file) = self
+            .config
+            .tabs
+            .get(tab)
+            .and_then(|tab| tab.sounds.get(&sound.key))
+        else {
+            return vec![ClipId::file(path)];
+        };
+        let ids = file.with_clips().map(|(clip, _)| clip);
         ids.map(|clip| ClipId::new(path, clip)).collect()
     }
 
@@ -82,7 +91,7 @@ impl AppState {
             .collect();
         let name = numbered_name(&self.display_name(source), &taken);
         let file = self.sound_config_mut(&ClipId::file(&source.path))?;
-        let id = file.next_clip_id();
+        let id = file.next_clip_id(random_u32);
         file.clips.push(ClipConfig {
             id,
             config: SoundConfig {
@@ -101,45 +110,29 @@ impl AppState {
         Some(copy)
     }
 
-    /// Removes `clip` from a file that has more clips (also from its tab's order). If it's the
-    /// file's own clip, the lowest-numbered more clip takes its place: its metadata moves over (its
-    /// name too, so it keeps showing as before) and so does its spot in the order. Returns the
-    /// clips that are gone: `clip`, and the moved clip's old id; empty if nothing changed (e.g. for
-    /// the last clip of a file, which goes only with the file).
+    /// Removes `clip` from a file that has more clips (also from its tab's order). The file's own
+    /// clip is only marked deleted: the file stays for its other clips, which keep their ids.
+    /// Returns the clip if it's gone; empty if nothing changed (e.g. for the last clip of a file,
+    /// which goes only with the file).
     pub fn delete_clip(&mut self, clip: &ClipId) -> Vec<ClipId> {
         if self.clips_of(&clip.path).len() < 2 || self.sound_config(clip).is_none() {
             return Vec::new();
         }
-        if clip.clip != 0 {
-            if let Some(file) = self.sound_config_mut(&ClipId::file(&clip.path)) {
-                file.clips.retain(|extra| extra.id != clip.clip);
-            }
-            self.forget_order(clip);
-            self.forget_awaited_levels(|id| id == clip);
-            return vec![clip.clone()];
-        }
-        let Some(moved) = self.promote_lowest_clip(&clip.path) else {
+        let Some(file) = self.sound_config_mut(&ClipId::file(&clip.path)) else {
             return Vec::new();
         };
+        if clip.clip == 0 {
+            *file = SoundConfig {
+                clips: std::mem::take(&mut file.clips),
+                own_clip_deleted: true,
+                ..SoundConfig::default()
+            };
+        } else {
+            file.clips.retain(|extra| extra.id != clip.clip);
+        }
         self.forget_order(clip);
-        self.rename_in_order(&moved, clip);
-        self.forget_awaited_levels(|id| id == clip || id == &moved);
-        vec![clip.clone(), moved]
-    }
-
-    /// Makes the lowest-numbered more clip of the file at `path` its own clip, replacing the
-    /// file's own clip's metadata. Returns the moved clip under its old id.
-    fn promote_lowest_clip(&mut self, path: &Path) -> Option<ClipId> {
-        let stem = file_stem(path);
-        let file = self.sound_config_mut(&ClipId::file(path))?;
-        let lowest = (0..file.clips.len()).min_by_key(|&index| file.clips[index].id)?;
-        let promoted = file.clips.remove(lowest);
-        let mut config = promoted.config;
-        // Its default name would become the file's.
-        config.name = (config.name).or_else(|| Some(default_name(&stem, promoted.id)));
-        config.clips = std::mem::take(&mut file.clips);
-        *file = config;
-        Some(ClipId::new(path, promoted.id))
+        self.forget_awaited_levels(|id| id == clip);
+        vec![clip.clone()]
     }
 }
 
@@ -148,8 +141,9 @@ mod tests {
     use std::fs;
 
     use super::*;
+    use crate::app::triggers::{Resolution, Trigger};
     use crate::config::{ClipKey, Config, TabConfig};
-    use crate::midi::{MidiBinding, MidiControl};
+    use crate::midi::{MidiBinding, MidiControl, MidiTrigger};
 
     struct Fixture {
         dir: tempfile::TempDir,
@@ -194,10 +188,37 @@ mod tests {
     }
 
     #[test]
-    fn default_names_number_the_clips() {
+    fn default_names_number_the_clips_by_position() {
         assert_eq!(default_name("Airhorn", 0), "Airhorn");
         assert_eq!(default_name("Airhorn", 1), "Airhorn (2)");
-        assert_eq!(default_name("Airhorn", u32::MAX), "Airhorn (4294967296)");
+        assert_eq!(default_name("Airhorn", 2), "Airhorn (3)");
+    }
+
+    #[test]
+    fn unnamed_clips_are_numbered_by_position_not_id() {
+        let mut f = fixture();
+        let copy = f.state.duplicate_clip(&f.clip(0)).expect("duplicated");
+        (f.state.sound_config_mut(&copy).expect("copy")).name = None;
+        assert_ne!(copy.clip, 1, "ids are random");
+        assert_eq!(f.state.display_name(&copy), "Airhorn (2)");
+    }
+
+    #[test]
+    fn clips_keep_the_order_they_were_added_in_whatever_their_ids() {
+        let mut f = fixture();
+        let file = f.state.sound_config_mut(&f.clip(0)).expect("exists");
+        for id in [900, 7] {
+            file.clips.push(ClipConfig {
+                id,
+                config: SoundConfig::default(),
+            });
+        }
+        assert_eq!(
+            f.state.clips_of(&f.clip(0).path),
+            [f.clip(0), f.clip(900), f.clip(7)]
+        );
+        assert_eq!(f.state.display_name(&f.clip(900)), "Airhorn (2)");
+        assert_eq!(f.state.display_name(&f.clip(7)), "Airhorn (3)");
     }
 
     #[test]
@@ -221,7 +242,8 @@ mod tests {
         source.color = "teal".parse().ok();
         source.auto_gain_db = Some(-4.2);
         let copy = f.state.duplicate_clip(&f.clip(0)).expect("duplicated");
-        assert_eq!(copy, f.clip(1));
+        assert_eq!(copy.path, f.clip(0).path);
+        assert_ne!(copy.clip, 0);
         assert_eq!(
             f.state.sound_config(&copy),
             Some(SoundConfig {
@@ -237,26 +259,22 @@ mod tests {
         let original = f.state.sound_config(&f.clip(0)).expect("still there");
         assert_eq!(original.shortcut_id.as_deref(), Some("play-airhorn"));
         assert!(original.midi.is_some());
-        assert_eq!(f.state.clips_of(&f.clip(0).path), [f.clip(0), f.clip(1)]);
+        assert_eq!(f.state.clips_of(&f.clip(0).path), [f.clip(0), copy]);
     }
 
     #[test]
-    fn duplicates_get_the_next_free_number_and_id() {
+    fn duplicates_get_the_next_free_number_and_a_new_id() {
         let mut f = fixture();
-        f.state.duplicate_clip(&f.clip(0));
+        let first = f.state.duplicate_clip(&f.clip(0)).expect("duplicated");
         let second = f.state.duplicate_clip(&f.clip(0)).expect("duplicated");
-        assert_eq!(second, f.clip(2));
+        assert_ne!(first, second);
         assert_eq!(f.state.display_name(&second), "Airhorn (3)");
-        let of_copy = f.state.duplicate_clip(&f.clip(1)).expect("duplicated");
+        let of_copy = f.state.duplicate_clip(&first).expect("duplicated");
         assert_eq!(f.state.display_name(&of_copy), "Airhorn (2) (2)");
 
-        assert_eq!(f.state.delete_clip(&f.clip(1)), [f.clip(1)]);
+        assert_eq!(f.state.delete_clip(&first), std::slice::from_ref(&first));
         let after_delete = f.state.duplicate_clip(&f.clip(0)).expect("duplicated");
-        assert_eq!(
-            after_delete,
-            f.clip(4),
-            "ids are never reused while higher ones exist"
-        );
+        assert_ne!(after_delete, first);
         assert_eq!(f.state.display_name(&after_delete), "Airhorn (2)");
     }
 
@@ -272,9 +290,15 @@ mod tests {
             .map(|clip| f.state.display_name(clip))
             .collect();
         assert_eq!(shown, ["Bruh", "Airhorn", "Airhorn (2)"]);
+        let copy_key = ClipKey::new("Airhorn.wav", copy.clip);
         assert_eq!(
             f.state.config.tabs[0].order,
-            ["Bruh.wav", "Airhorn.wav", "Airhorn.wav#1", "Airhorn.wav#5"].map(ClipKey::from)
+            [
+                ClipKey::from("Bruh.wav"),
+                ClipKey::from("Airhorn.wav"),
+                copy_key,
+                ClipKey::from("Airhorn.wav#5")
+            ]
         );
         assert_eq!(f.state.delete_clip(&copy), [copy]);
         assert_eq!(f.state.config.tabs[0].order, order, "stale #5 stays");
@@ -283,10 +307,14 @@ mod tests {
     #[test]
     fn the_last_clip_of_a_file_is_not_deleted_alone() {
         let mut f = fixture();
-        f.state.duplicate_clip(&f.clip(0));
-        assert_eq!(f.state.delete_clip(&f.clip(7)), [], "no such clip");
-        assert_eq!(f.state.delete_clip(&f.clip(1)), [f.clip(1)]);
-        assert_eq!(f.state.sound_config(&f.clip(1)), None);
+        let copy = f.state.duplicate_clip(&f.clip(0)).expect("duplicated");
+        assert_eq!(
+            f.state.delete_clip(&f.clip(copy.clip ^ 1)),
+            [],
+            "no such clip"
+        );
+        assert_eq!(f.state.delete_clip(&copy), std::slice::from_ref(&copy));
+        assert_eq!(f.state.sound_config(&copy), None);
         assert_eq!(f.state.clips_of(&f.clip(0).path), [f.clip(0)]);
         assert_eq!(f.state.delete_clip(&f.clip(0)), [], "goes with the file");
         assert!(f.state.sound_config(&f.clip(0)).is_some());
@@ -296,45 +324,53 @@ mod tests {
     }
 
     #[test]
-    fn deleting_the_files_own_clip_moves_the_lowest_copy_into_its_place() {
+    fn deleting_the_files_own_clip_hides_it_and_keeps_the_others_as_they_are() {
         let mut f = fixture();
         fs::write(f.dir.path().join("Bruh.wav"), b"").expect("write");
         f.state.library.changed(&f.dir.path().join("Bruh.wav"));
-        let unnamed = f.state.duplicate_clip(&f.clip(0)).expect("duplicated");
-        let named = f.state.duplicate_clip(&f.clip(0)).expect("duplicated");
-        (f.state.sound_config_mut(&unnamed).expect("copy")).name = None;
-        (f.state.sound_config_mut(&named).expect("copy")).color = "red".parse().ok();
-        f.state.config.tabs[0].order =
-            ["Airhorn.wav", "Bruh.wav", "Airhorn.wav#2", "Airhorn.wav#1"]
-                .map(ClipKey::from)
-                .to_vec();
+        let copy = f.state.duplicate_clip(&f.clip(0)).expect("duplicated");
+        (f.state.sound_config_mut(&copy).expect("copy")).color = "red".parse().ok();
+        let copy_key = ClipKey::new("Airhorn.wav", copy.clip);
+        f.state.config.tabs[0].order = vec![
+            ClipKey::from("Airhorn.wav"),
+            ClipKey::from("Bruh.wav"),
+            copy_key.clone(),
+        ];
+        let before = f.state.sound_config(&copy);
 
-        assert_eq!(f.state.delete_clip(&f.clip(0)), [f.clip(0), f.clip(1)]);
+        assert_eq!(f.state.delete_clip(&f.clip(0)), [f.clip(0)]);
 
-        let own = f
-            .state
-            .sound_config(&f.clip(0))
-            .expect("the file's own clip");
+        assert_eq!(f.state.sound_config(&f.clip(0)), None);
         assert_eq!(
-            own.name.as_deref(),
-            Some("Airhorn (2)"),
-            "keeps its shown name"
+            f.state.clips_of(&f.clip(0).path),
+            std::slice::from_ref(&copy)
         );
-        assert_eq!(
-            (own.volume, own.start_ms),
-            (0.5, 100),
-            "copied from the original"
-        );
-        assert_eq!(own.shortcut_id, None, "copies have no triggers");
-        assert_eq!(f.state.clips_of(&f.clip(0).path), [f.clip(0), f.clip(2)]);
-        assert_eq!(
-            f.state.sound_config(&f.clip(2)).and_then(|copy| copy.color),
-            "red".parse().ok()
-        );
+        assert_eq!(f.state.sound_config(&copy), before, "unchanged, same id");
         assert_eq!(
             f.state.config.tabs[0].order,
-            ["Bruh.wav", "Airhorn.wav#2", "Airhorn.wav"].map(ClipKey::from),
-            "the moved clip keeps its spot"
+            [ClipKey::from("Bruh.wav"), copy_key]
         );
+        let file = &f.state.config.tabs[0].sounds["Airhorn.wav"];
+        assert!(file.own_clip_deleted);
+        assert_eq!(
+            (file.volume, file.start_ms),
+            (1.0, 0),
+            "its settings are gone"
+        );
+        assert_eq!(file.shortcut_id, None);
+        assert!(f.state.play_request(&f.clip(0)).is_none());
+        let table = f.state.trigger_table();
+        let hotkey = Trigger::Hotkey("play-airhorn".to_owned());
+        let midi = Trigger::Midi(MidiTrigger {
+            port: "Pad".to_owned(),
+            channel: 1,
+            control: MidiControl::Note(36),
+        });
+        for trigger in [hotkey, midi] {
+            assert_eq!(table.resolve(&trigger), Resolution::Run(Vec::new()));
+        }
+        f.state.search = "Airhorn".to_owned();
+        assert_eq!(f.state.visible_clips(), std::slice::from_ref(&copy));
+        assert!(f.state.deletes_file(&copy), "the last clip left");
     }
 }

@@ -12,6 +12,7 @@ mod hotkeys;
 mod level;
 mod midi;
 mod order;
+mod plays;
 mod recording;
 mod rename;
 mod services;
@@ -40,6 +41,9 @@ use crate::library::durations::DurationProbe;
 use crate::library::trash::Trash;
 use crate::library::watch::{FolderEvent, FolderWatcher};
 use crate::midi::{HOTPLUG_POLL, MidiEvent, MidiInput, MidiService, MidiTrigger};
+use crate::plays::device;
+use crate::plays::format::{is_log_file, is_plays_file, log_file_name};
+use crate::plays::log::{PlayEvent, PlayLog};
 use crate::record::{RecordEvent, Recorder};
 
 pub use categories::{Group, Pane};
@@ -161,6 +165,7 @@ pub enum Setting {
     CookiesFromBrowser(Option<BrowserCookies>),
     BoardLayout(BoardLayout),
     BoardDisplay(BoardDisplay),
+    ShowPlayCounts(bool),
 }
 
 impl Setting {
@@ -176,6 +181,7 @@ impl Setting {
             Self::CookiesFromBrowser(cookies) => settings.cookies_from_browser = cookies,
             Self::BoardLayout(layout) => settings.board_layout = layout,
             Self::BoardDisplay(display) => settings.board_display = display,
+            Self::ShowPlayCounts(show) => settings.show_play_counts = show,
         }
     }
 
@@ -191,7 +197,8 @@ impl Setting {
             | Self::StopAllHotkey(_)
             | Self::CookiesFromBrowser(_)
             | Self::BoardLayout(_)
-            | Self::BoardDisplay(_) => {}
+            | Self::BoardDisplay(_)
+            | Self::ShowPlayCounts(_) => {}
         }
     }
 }
@@ -226,6 +233,10 @@ pub struct App {
     trash: Box<dyn Trash>,
     /// Measures the sounds for their tiles; `None` if its thread couldn't start.
     durations: Option<DurationProbe>,
+    /// Counts plays; `None` if its thread couldn't start.
+    plays: Option<PlayLog>,
+    /// The file name of this device's play logs.
+    own_log: String,
     /// The config changed and hasn't been saved yet.
     unsaved: bool,
     applied_theme: Option<Theme>,
@@ -241,8 +252,11 @@ impl App {
         let mut store = services.config;
         let (config, config_errors) = store.load();
         // Sounds' settings that aren't in their folder's file yet (e.g. from an older version).
-        let unsaved = store.has_unsynced(&config);
+        let mut unsaved = store.has_unsynced(&config);
         let mut state = AppState::new(config);
+        let host = device::hostname();
+        unsaved |= device::ensure(&mut state.config.device, &host, device::random_bytes);
+        let device_id = (state.config.device.as_ref()).map_or_else(String::new, |d| d.id.clone());
         state.url_import_unavailable = services.downloader.unavailable();
         (state.errors).extend(config_errors.iter().map(ToString::to_string));
         let audio = match services.audio {
@@ -259,7 +273,9 @@ impl App {
         let wake = move || ctx.request_repaint();
         let (trigger_tx, trigger_rx) = mpsc::channel();
         let player = audio.as_ref().map(|audio| audio.player());
-        let triggers = Dispatcher::start(trigger_rx, player, wake.clone())
+        let plays = start_play_log(device_id.clone(), wake.clone());
+        let logger = plays.as_ref().map(PlayLog::logger);
+        let triggers = Dispatcher::start(trigger_rx, player, logger, wake.clone())
             .inspect_err(|error| {
                 state
                     .errors
@@ -280,6 +296,8 @@ impl App {
             recorder: services.recorder,
             trash: services.trash,
             durations: start_duration_probe(),
+            plays,
+            own_log: log_file_name(&device_id),
             unsaved,
             applied_theme: None,
             hotkeys,
@@ -332,6 +350,10 @@ impl App {
         }
         for event in self.recorder.poll() {
             self.record_event(event);
+        }
+        let play_events = self.plays.as_ref().map(PlayLog::poll);
+        for event in play_events.into_iter().flatten() {
+            self.play_event(event);
         }
         let measured = self.durations.as_ref().map(DurationProbe::poll);
         for (path, duration) in measured.into_iter().flatten() {
@@ -593,7 +615,7 @@ impl App {
             return;
         };
         self.close_editor();
-        let mut editor = SoundEditor::open(clip, &saved);
+        let mut editor = SoundEditor::open(clip, &saved, self.state.default_name(clip));
         match &self.audio {
             Some(audio) => audio.load_waveform(path),
             None => editor.waveform_loaded(Err("no audio".to_owned())),
@@ -604,7 +626,10 @@ impl App {
     /// Opens the "Rename sound" window, replacing one open for another clip.
     fn rename_sound(&mut self, clip: &ClipId) {
         match self.state.sound_config(clip) {
-            Some(saved) => self.state.rename = Some(Rename::open(clip, &saved)),
+            Some(saved) => {
+                let default_name = self.state.default_name(clip);
+                self.state.rename = Some(Rename::open(clip, &saved, default_name));
+            }
             None => self.show_error(format!("{} is not in any tab", clip.path.display())),
         }
     }
@@ -857,6 +882,10 @@ impl App {
             self.folder_file_changed(event.path());
             return;
         }
+        if is_plays_file(event.path()) {
+            self.play_log_changed(event.path());
+            return;
+        }
         match event {
             FolderEvent::Listing(path) => {
                 self.state.library.changed(&path);
@@ -896,8 +925,35 @@ impl App {
     }
 
     fn play(&mut self, clip: &ClipId) {
-        if let Some(request) = self.state.play_request(clip) {
-            self.with_audio(|audio| audio.play(request));
+        let Some(request) = self.state.play_request(clip) else {
+            return;
+        };
+        let Some(audio) = &self.audio else {
+            return;
+        };
+        audio.play(request);
+        if let Some(plays) = &self.plays {
+            plays.logger().played(&clip.path, clip.clip);
+        }
+    }
+
+    fn play_event(&mut self, event: PlayEvent) {
+        match event {
+            PlayEvent::Hashed { path, hash } => self.state.plays.set_hash(path, hash),
+            PlayEvent::Logged { log, record } => self.state.plays.add(log, record),
+            PlayEvent::Loaded { log, records } => self.state.plays.replace_log(log, records),
+            PlayEvent::Failed(message) => self.show_error(message),
+        }
+    }
+
+    /// Another device's play log changed (e.g. synced); ours is known already.
+    fn play_log_changed(&mut self, path: &Path) {
+        let ours = path.file_name().is_some_and(|name| *name == *self.own_log);
+        if ours || !is_log_file(path) {
+            return;
+        }
+        if let Some(plays) = &self.plays {
+            plays.reload(path);
         }
     }
 
@@ -1023,7 +1079,10 @@ impl App {
     fn library_changed(&mut self) {
         self.measure_sounds();
         let sounds = self.state.library.folders().iter().flat_map(|f| &f.sounds);
-        let paths = sounds.map(|sound| sound.path.clone()).collect();
+        let paths: Vec<PathBuf> = sounds.map(|sound| sound.path.clone()).collect();
+        if let Some(plays) = &self.plays {
+            plays.hash_sounds(paths.clone());
+        }
         self.with_audio(|audio| audio.preload(paths));
         self.request_levels();
     }
@@ -1039,7 +1098,11 @@ impl App {
         }
     }
 
+    /// Watches the tab folder `dir` and reads its play logs.
     fn watch(&mut self, dir: &Path) {
+        if let Some(plays) = &self.plays {
+            plays.load(dir);
+        }
         if let Err(error) = self.watcher.watch(dir) {
             // The tab shows why the folder can't be read; a missing folder is the usual reason.
             tracing::warn!("could not watch {}: {error}", dir.display());
@@ -1101,6 +1164,12 @@ fn start_midi(
     };
     MidiService::start(input, HOTPLUG_POLL, wake, on_trigger)
         .inspect_err(|error| tracing::error!("could not start MIDI: {error}"))
+        .ok()
+}
+
+fn start_play_log(device_id: String, wake: impl Fn() + Send + 'static) -> Option<PlayLog> {
+    PlayLog::start(device_id, wake)
+        .inspect_err(|error| tracing::error!("could not start counting plays: {error}"))
         .ok()
 }
 

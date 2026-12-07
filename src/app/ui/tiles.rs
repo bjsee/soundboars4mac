@@ -103,7 +103,8 @@ fn centered(area: Rect, galley: &Galley) -> Pos2 {
     area.center() - galley.rect.center().to_vec2()
 }
 
-/// The length on the left, the triggers on the right, cut off with "…" so they never overlap.
+/// The length on the left, the play count and triggers on the right, cut off with "…" so they
+/// never overlap.
 fn paint_footer(
     ui: &egui::Ui,
     painter: &egui::Painter,
@@ -117,11 +118,16 @@ fn paint_footer(
         .layout_no_wrap(content.length.clone(), font.clone(), color);
     let length_width = length.size().x;
     painter.galley(Pos2::new(area.left(), area.top()), length, color);
-    if content.triggers.is_empty() {
+    let plays = content.plays.as_deref().unwrap_or_default();
+    let parts: Vec<&str> = [plays, content.triggers.as_str()]
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect();
+    if parts.is_empty() {
         return;
     }
     let width = area.width() - length_width - 8.0;
-    let triggers = clip_widget::one_line(ui, &content.triggers, font, color, width);
+    let triggers = clip_widget::one_line(ui, &parts.join(" · "), font, color, width);
     let pos = Pos2::new(area.right() - triggers.size().x, area.top());
     painter.galley(pos, triggers, color);
 }

@@ -34,6 +34,18 @@ pub struct Config {
     pub target: Option<SavedTarget>,
     /// In display order.
     pub tabs: Vec<TabConfig>,
+    /// This device, whose play log is written; `None` until the app first started.
+    pub device: Option<DeviceConfig>,
+}
+
+/// Which device this is, in `config.toml` (never synced): it names the device's play log.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DeviceConfig {
+    /// 8 lowercase hex digits.
+    pub id: String,
+    /// The host the id was made on.
+    pub host: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -62,6 +74,8 @@ pub struct Settings {
     pub board_layout: BoardLayout,
     /// Whether the board shows sounds as tiles or as a list.
     pub board_display: BoardDisplay,
+    /// Tiles and list rows show how often their clip was played.
+    pub show_play_counts: bool,
 }
 
 impl Default for Settings {
@@ -79,6 +93,7 @@ impl Default for Settings {
             cookies_from_browser: None,
             board_layout: BoardLayout::default(),
             board_display: BoardDisplay::default(),
+            show_play_counts: false,
         }
     }
 }
@@ -324,6 +339,10 @@ pub struct SoundConfig {
         deserialize_with = "deserialize_clips"
     )]
     pub clips: Vec<ClipConfig>,
+    /// The file's own clip was deleted while it had more clips: the file stays for them, but its
+    /// own clip isn't on the board. Clips never take another clip's id, so their plays stay theirs.
+    #[serde(skip_serializing_if = "is_false")]
+    pub own_clip_deleted: bool,
 }
 
 impl Default for SoundConfig {
@@ -340,6 +359,7 @@ impl Default for SoundConfig {
             color: None,
             category: None,
             clips: Vec::new(),
+            own_clip_deleted: false,
         }
     }
 }
@@ -396,12 +416,19 @@ impl SoundConfig {
         end.saturating_sub(Duration::from_millis(self.start_ms))
     }
 
-    /// The file's clips with their ids: its own (0, `self`), then [`Self::clips`] in id order.
+    /// The file's clips with their ids: its own (0, `self`) unless it was deleted, then
+    /// [`Self::clips`] in the order they were added (their ids are random).
     pub fn with_clips(&self) -> impl Iterator<Item = (u32, &SoundConfig)> {
-        let mut extra: Vec<&ClipConfig> = self.clips.iter().collect();
-        extra.sort_by_key(|clip| clip.id);
-        let extra = extra.into_iter().map(|clip| (clip.id, &clip.config));
-        std::iter::once((0, self)).chain(extra)
+        let extra = self.clips.iter().map(|clip| (clip.id, &clip.config));
+        // A file is never without a clip on the board, e.g. after its clips were edited away by hand.
+        let own_shown = !self.own_clip_deleted || self.clips.is_empty();
+        let own = own_shown.then_some((0, self));
+        own.into_iter().chain(extra)
+    }
+
+    /// Where the clip with this id is among the file's clips (0 if it has none such).
+    pub fn clip_position(&self, id: u32) -> usize {
+        (self.with_clips().position(|(clip, _)| clip == id)).unwrap_or_default()
     }
 
     /// The clip with this id: `self` for 0.
@@ -411,7 +438,8 @@ impl SoundConfig {
             .map(|(_, config)| config)
     }
 
-    /// The clip with this id to change: `self` for 0.
+    /// The clip with this id to change: `self` for 0, which is also the file's entry when its own
+    /// clip was deleted.
     pub fn clip_mut(&mut self, id: u32) -> Option<&mut SoundConfig> {
         if id == 0 {
             return Some(self);
@@ -420,9 +448,15 @@ impl SoundConfig {
         Some(&mut clip.config)
     }
 
-    /// The id for a new clip: one more than the highest so far.
-    pub fn next_clip_id(&self) -> u32 {
-        self.clips.iter().map(|clip| clip.id).max().unwrap_or(0) + 1
+    /// The id for a new clip: the first number from `random` that no clip of the file has, so
+    /// a deleted clip's id (and with it its plays) never comes back.
+    pub fn next_clip_id(&self, mut random: impl FnMut() -> u32) -> u32 {
+        loop {
+            let id = random();
+            if id != 0 && self.clips.iter().all(|clip| clip.id != id) {
+                return id;
+            }
+        }
     }
 }
 
@@ -459,6 +493,7 @@ fn deserialize_clips<'de, D: serde::Deserializer<'de>>(
         })
         .map(|mut clip| {
             clip.config.clips.clear();
+            clip.config.own_clip_deleted = false;
             clip
         })
         .collect())
@@ -495,6 +530,7 @@ mod tests {
                 .into_iter()
                 .map(|tab| tab.into_tab(None))
                 .collect(),
+            device: file.device,
         }
     }
 
@@ -509,6 +545,23 @@ mod tests {
 
     fn folder_text(tab: &TabConfig) -> String {
         fs::read_to_string(tab.path.join(FOLDER_FILE)).expect("a folder file")
+    }
+
+    #[test]
+    fn the_device_is_saved_in_config_toml() {
+        let (dir, mut store) = store();
+        let mut config = sample(dir.path());
+        config.device = Some(DeviceConfig {
+            id: "3f9a1c7e".to_owned(),
+            host: "desktop".to_owned(),
+        });
+        assert!(store.save(&config).is_empty());
+        let text = fs::read_to_string(store.path()).expect("read");
+        assert!(
+            text.contains("[device]\nid = \"3f9a1c7e\"\nhost = \"desktop\""),
+            "{text}"
+        );
+        assert_eq!(ConfigStore::new(store.path().to_owned()).load().0, config);
     }
 
     #[test]
@@ -571,8 +624,10 @@ mod tests {
                         color: Some(TileColor::Custom([255, 136, 0])),
                         category: None,
                         clips: Vec::new(),
+                        own_clip_deleted: false,
                     },
                 }],
+                own_clip_deleted: false,
             },
         );
         tab.order = vec![
@@ -610,12 +665,14 @@ mod tests {
                 )),
                 board_layout: BoardLayout::TwoPanes,
                 board_display: BoardDisplay::List,
+                show_play_counts: true,
             },
             target: Some(SavedTarget {
                 process_binary: Some("Discord".to_owned()),
                 app_name: "WEBRTC VoiceEngine".to_owned(),
             }),
             tabs: vec![tab, TabConfig::for_folder(sfx)],
+            device: None,
         }
     }
 
@@ -965,9 +1022,42 @@ mod tests {
     }
 
     #[test]
-    fn clips_are_found_by_id_and_new_ids_follow_the_highest() {
+    fn a_deleted_own_clip_is_no_clip_but_its_entry_stays() {
+        let mut sound = SoundConfig {
+            own_clip_deleted: true,
+            clips: vec![ClipConfig {
+                id: 7,
+                config: SoundConfig::default(),
+            }],
+            ..SoundConfig::default()
+        };
+        let ids: Vec<u32> = sound.with_clips().map(|(id, _)| id).collect();
+        assert_eq!(ids, [7]);
+        assert_eq!(sound.clip(0), None);
+        assert!(sound.clip_mut(0).is_some(), "the file's entry");
+        assert!(sound.clip(7).is_some());
+        sound.clips.clear();
+        assert_eq!(sound.with_clips().count(), 1, "a file always has a clip");
+    }
+
+    #[test]
+    fn a_deleted_own_clip_is_saved_only_when_set() {
+        let text = |sound: &SoundConfig| toml::to_string(sound).expect("serializes");
+        let deleted = SoundConfig {
+            own_clip_deleted: true,
+            ..SoundConfig::default()
+        };
+        assert!(text(&deleted).contains("own_clip_deleted = true"));
+        assert!(!text(&SoundConfig::default()).contains("own_clip_deleted"));
+        let loaded: SoundConfig = toml::from_str(&text(&deleted)).expect("parses");
+        assert!(loaded.own_clip_deleted);
+    }
+
+    #[test]
+    fn clips_are_found_by_id_and_new_ids_are_random_and_unused() {
         let mut sound = SoundConfig::default();
-        assert_eq!(sound.next_clip_id(), 1);
+        let mut random = [0, 3, 3, 9, 1].into_iter();
+        assert_eq!(sound.next_clip_id(|| random.next().unwrap_or(1)), 3);
         for id in [3, 1] {
             sound.clips.push(ClipConfig {
                 id,
@@ -977,9 +1067,13 @@ mod tests {
                 },
             });
         }
-        assert_eq!(sound.next_clip_id(), 4);
+        assert_eq!(
+            sound.next_clip_id(|| random.next().unwrap_or(1)),
+            9,
+            "0 and 3 are taken"
+        );
         let ids: Vec<u32> = sound.with_clips().map(|(id, _)| id).collect();
-        assert_eq!(ids, [0, 1, 3], "in id order");
+        assert_eq!(ids, [0, 3, 1], "in the order they were added");
         assert_eq!(sound.clip(3).map(|clip| clip.start_ms), Some(3));
         assert_eq!(sound.clip(2), None);
         sound.clip_mut(1).expect("exists").volume = 0.5;

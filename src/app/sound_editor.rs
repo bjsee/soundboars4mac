@@ -79,6 +79,7 @@ pub struct SoundEditor {
     pub file_name: String,
     /// The name shown on the tile, as edited (see [`Self::saved_name`]).
     pub name: String,
+    default_name: String,
     /// The name field should take the keyboard focus (the editor was opened for a new duplicate).
     pub focus_name: bool,
     /// The clip is a new duplicate that only stays once it's saved: closing the editor without
@@ -110,19 +111,20 @@ pub struct SoundEditor {
 }
 
 impl SoundEditor {
-    /// Edits `clip`, starting from its saved metadata. The waveform is loading.
-    pub fn open(clip: &ClipId, saved: &SoundConfig) -> Self {
+    /// Edits `clip`, starting from its saved metadata; `default_name` is what it shows without a
+    /// name of its own. The waveform is loading.
+    pub fn open(clip: &ClipId, saved: &SoundConfig, default_name: String) -> Self {
         let path = &clip.path;
         let file_name = path.file_name().map_or_else(
             || path.display().to_string(),
             |name| name.to_string_lossy().into_owned(),
         );
-        let name = (saved.name.clone())
-            .unwrap_or_else(|| clips::default_name(&clips::file_stem(path), clip.clip));
+        let name = saved.name.clone().unwrap_or_else(|| default_name.clone());
         Self {
             clip: clip.clone(),
             file_name,
             name,
+            default_name,
             focus_name: false,
             unsaved_copy: false,
             volume: saved.volume,
@@ -273,7 +275,7 @@ impl SoundEditor {
 
     /// What the tile shows without a name of its own (see [`clips::default_name`]).
     pub fn default_name(&self) -> String {
-        clips::default_name(&clips::file_stem(&self.clip.path), self.clip.clip)
+        self.default_name.clone()
     }
 
     /// Writes the name, volume, trim, MIDI binding, hotkey and color into `config`: a trim to the end of
@@ -379,7 +381,11 @@ mod tests {
             end_ms,
             ..SoundConfig::default()
         };
-        let mut editor = SoundEditor::open(&ClipId::file("/sounds/Air horn.mp3"), &saved);
+        let mut editor = SoundEditor::open(
+            &ClipId::file("/sounds/Air horn.mp3"),
+            &saved,
+            "Air horn".to_owned(),
+        );
         editor.waveform_loaded(Ok(waveform()));
         editor
     }
@@ -400,7 +406,11 @@ mod tests {
             auto_gain_db: Some(-6.0),
             ..SoundConfig::default()
         };
-        let mut leveled = SoundEditor::open(&ClipId::file("/sounds/Air horn.mp3"), &saved);
+        let mut leveled = SoundEditor::open(
+            &ClipId::file("/sounds/Air horn.mp3"),
+            &saved,
+            "Air horn".to_owned(),
+        );
         let volume = leveled.preview_request(None).volume;
         assert!((volume - 0.501).abs() < 1e-3, "{volume}");
 
@@ -430,7 +440,7 @@ mod tests {
     fn legacy_clips_stay_legacy_whatever_their_edited_volume() {
         let (_dir, state, clip) = legacy_airhorn();
         let config = state.sound_config(&clip).expect("exists");
-        let mut editor = SoundEditor::open(&clip, &config);
+        let mut editor = SoundEditor::open(&clip, &config, state.default_name(&clip));
         assert!(editor.is_legacy(&state));
         editor.apply(EditorAction::Volume(1.0));
         assert!(editor.is_legacy(&state), "until saved");
@@ -441,14 +451,14 @@ mod tests {
             ..SoundConfig::default()
         };
         let other = ClipId::file("/sounds/Leveled.wav");
-        assert!(!SoundEditor::open(&other, &leveled).is_legacy(&state));
+        assert!(!SoundEditor::open(&other, &leveled, "Leveled".to_owned()).is_legacy(&state));
     }
 
     #[test]
     fn use_auto_level_resets_the_volume_for_good() {
         let (_dir, state, clip) = legacy_airhorn();
         let config = state.sound_config(&clip).expect("exists");
-        let mut editor = SoundEditor::open(&clip, &config);
+        let mut editor = SoundEditor::open(&clip, &config, state.default_name(&clip));
         editor.apply(EditorAction::UseAutoLevel);
         assert!(editor.use_auto_level);
         assert_eq!(editor.volume, 1.0);
@@ -488,7 +498,11 @@ mod tests {
             end_ms: None,
             ..SoundConfig::default()
         };
-        let editor = SoundEditor::open(&ClipId::file("/sounds/Air horn.mp3"), &saved);
+        let editor = SoundEditor::open(
+            &ClipId::file("/sounds/Air horn.mp3"),
+            &saved,
+            "Air horn".to_owned(),
+        );
         assert_eq!(editor.file_name, "Air horn.mp3");
         assert_eq!(editor.name, "Air horn");
         assert_eq!(editor.volume, 0.5);
@@ -504,7 +518,7 @@ mod tests {
         editor.apply(EditorAction::Name("  Horn of doom ".to_owned()));
         assert_eq!(saved(&editor).name.as_deref(), Some("Horn of doom"));
 
-        let reopened = SoundEditor::open(&editor.clip, &saved(&editor));
+        let reopened = SoundEditor::open(&editor.clip, &saved(&editor), editor.default_name());
         assert_eq!(reopened.name, "Horn of doom");
         assert_eq!(reopened.file_name, "Air horn.mp3");
 
@@ -520,7 +534,8 @@ mod tests {
             color: "red".parse().ok(),
             ..SoundConfig::default()
         };
-        let mut editor = SoundEditor::open(&ClipId::file("/sounds/a.wav"), &saved_red);
+        let mut editor =
+            SoundEditor::open(&ClipId::file("/sounds/a.wav"), &saved_red, "a".to_owned());
         assert_eq!(editor.color, saved_red.color);
         let custom = "#123456".parse().ok();
         editor.apply(EditorAction::Color(custom));
@@ -532,7 +547,8 @@ mod tests {
     #[test]
     fn more_clips_are_edited_with_their_numbered_default_name() {
         let clip = ClipId::new("/sounds/Air horn.mp3", 1);
-        let mut editor = SoundEditor::open(&clip, &SoundConfig::default());
+        let mut editor =
+            SoundEditor::open(&clip, &SoundConfig::default(), "Air horn (2)".to_owned());
         assert_eq!(editor.name, "Air horn (2)");
         assert_eq!(editor.file_name, "Air horn.mp3");
         assert_eq!(saved(&editor).name, None);
@@ -558,7 +574,11 @@ mod tests {
 
     #[test]
     fn a_failed_waveform_keeps_the_trim() {
-        let mut editor = SoundEditor::open(&ClipId::file("a.wav"), &SoundConfig::default());
+        let mut editor = SoundEditor::open(
+            &ClipId::file("a.wav"),
+            &SoundConfig::default(),
+            "a".to_owned(),
+        );
         editor.waveform_loaded(Err("broken".to_owned()));
         assert_eq!(editor.waveform, WaveformState::Failed("broken".to_owned()));
         assert_eq!(trim(&editor), (0, None));
@@ -660,7 +680,7 @@ mod tests {
         editor.apply(EditorAction::MidiAnyDevice(false));
         assert_eq!(saved(&editor).midi, Some(learned));
 
-        let reopened = SoundEditor::open(&editor.clip, &saved(&editor));
+        let reopened = SoundEditor::open(&editor.clip, &saved(&editor), editor.default_name());
         assert!(!reopened.midi_any_device);
         let mut reopened = SoundEditor::open(
             &editor.clip,
@@ -668,6 +688,7 @@ mod tests {
                 midi: Some(any_port),
                 ..SoundConfig::default()
             },
+            editor.default_name(),
         );
         assert!(reopened.midi_any_device);
 
@@ -740,7 +761,11 @@ mod tests {
             shortcut_id: Some("play-air-horn".to_owned()),
             ..SoundConfig::default()
         };
-        let mut editor = SoundEditor::open(&ClipId::file("/sounds/Air horn.mp3"), &saved);
+        let mut editor = SoundEditor::open(
+            &ClipId::file("/sounds/Air horn.mp3"),
+            &saved,
+            "Air horn".to_owned(),
+        );
         assert_eq!(editor.hotkey, Some(ctrl_f13));
         assert_eq!(editor.shortcut_id.as_deref(), Some("play-air-horn"));
 

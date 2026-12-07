@@ -24,6 +24,8 @@ const BAR_INSET: f32 = 3.0;
 pub struct Content {
     pub name: String,
     pub length: String,
+    /// The play count while play counts are shown (empty if never played), else `None`.
+    pub plays: Option<String>,
     pub triggers: String,
     pub progress: Option<f32>,
 }
@@ -83,6 +85,8 @@ pub fn show(
         let content = Content {
             name,
             length: state.length_label(clip),
+            plays: (state.config.settings.show_play_counts)
+                .then(|| state.play_label(clip).unwrap_or_default()),
             triggers: footer_triggers(state, clip),
             progress,
         };

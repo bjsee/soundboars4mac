@@ -20,6 +20,7 @@ a chosen app's recording stream.
 | MIDI | `midir`, MIDI-learn mode, `(port name, channel, note/CC)` mapping, hotplug by polling. |
 | Library | Folder-based: every added folder is a tab, watched with `notify`. Per-sound metadata (name, color, category, hotkey, MIDI, trim, volume), the tile order and the categories live in the tab folder's `.soundboars.toml` (so syncing the folder between devices syncs them), keyed by path relative to the folder. Tabs have no custom names (the folder's name). A file can be on the board several times as **clips** (config only, the file is never copied); renaming never renames the file. **Categories** are per tab, one per clip (no tags); the board layout (sections / two panes) and display (tiles / list) are global settings. |
 | Leveling | Every clip is **auto-leveled** over its trimmed range: EBU R128 integrated loudness (`ebur128`, loudest momentary loudness when the gate leaves no integrated value, e.g. very short sounds, padded to 400 ms) to −14 LUFS, a boost capped at +12 dB and never lifting the sample peak above 0 dBFS (cuts unlimited, silence 0 dB). The gain is stored as `SoundConfig::auto_gain_db` (rounded to 0.1 dB, per clip, re-measured when the trim or file changes); a leveled clip plays `volume × 10^(auto_gain_db/20)`, so `volume` is only the user's offset (the editor calls it "Volume offset"). **Legacy** clips (no stored level, `volume != 1.0`: hand-adjusted before leveling) keep playing at `volume` alone and are marked (⚠) until the user picks "Use auto level" (resets `volume` to 1.0) per clip or per tab (after a confirm). Pending = no level, `volume == 1.0`. Mixed app versions on one synced folder aren't supported (an older app ignores `auto_gain_db` and plays leveled clips at the offset only). |
+| Play counts | Every device appends the plays it starts (clicks, hotkeys, MIDI; no previews) to its own log in the tab folder, `.soundboars-plays-<device id>.log` (append-only, never rewritten, so syncing never makes two devices write one file); a clip's count is the sum over all devices' logs. Lines are `<RFC 3339 UTC seconds>\tplay\t<SHA-256 of the file's content>\t<clip id>\t<file name>`: plays belong to the content, so a new file under an old name starts at 0, editing a file resets its count, identical files in one folder share it. Deleted clips' lines stay and are ignored. Clips never take another clip's key: the own clip is id 0 forever, extra clips get random ids, deleting the own clip only hides it. Counts show on tiles/rows with "Show play counts". |
 | Trimming | **Non-destructive**: `start_ms`/`end_ms` stored in config, audio files never modified. Waveform = min/max peaks computed in the background. |
 | URL import | Spawn `yt-dlp -x --audio-format mp3 …` into the chosen tab folder (via a hidden staging folder), parse progress, then open "Edit sound" (trim editor). |
 | Recording | "🎤 Record" dialog → a PipeWire capture stream `soundboars-recorder` (default mic, default sink monitor via `stream.capture.sink`, or a device via `target.object`) → 16-bit 48 kHz stereo WAV (`hound`) in the tab folder, then "Edit sound". |
@@ -158,11 +159,16 @@ scripts/in-container.sh scripts/test-headless.sh run cargo run --example play   
   `None`; `level_state()` → `LevelState::{Pending, Leveled(dB), Legacy}`, `level_volume()`,
   `round_gain`), trim, hotkey, MIDI, and `clips` (`ClipConfig { id ≥ 1,
   #[serde(flatten)] config }`: more clips of the same file; nested clips and bad ids are dropped
-  on load); hotkey, shortcut id and MIDI sync too. `tabs[i].order` is the dragged tile order as `ClipKey`s (`"Airhorn.wav"`,
+  on load) and `own_clip_deleted` (skipped when false: the own clip was deleted while the file
+  had more clips; `with_clips` skips it unless there are no others); hotkey, shortcut id and MIDI
+  sync too. `tabs[i].order` is the dragged tile order as `ClipKey`s (`"Airhorn.wav"`,
   `"Airhorn.wav#2"`), empty = by name. `tabs[i].categories` (`CategoryConfig { name, collapsed }`,
   blank/repeated names dropped on load) and `tabs[i].uncategorized_collapsed`;
-  `settings.board_layout` (`sections`/`two-panes`) and `settings.board_display`
-  (`tiles`/`list`). `$SOUNDBOARS_CONFIG` overrides the path.
+  `settings.board_layout` (`sections`/`two-panes`), `settings.board_display`
+  (`tiles`/`list`) and `settings.show_play_counts`. `[device] id, host` in `config.toml` (never
+  synced) names this device's play log (`plays::device::ensure`: a new random id when missing,
+  invalid or made on another host, so a copied config doesn't make two machines write one log).
+  `$SOUNDBOARS_CONFIG` overrides the path.
 - `library`: tab = one folder, non-recursive, sorted by name; `watch::FolderWatcher` (impl
   `NotifyWatcher`) reports `FolderEvent::{Listing, Contents}`. `durations::DurationProbe` measures
   every listed sound once on a background thread (`audio::decode::probe_duration`: container frame
@@ -191,14 +197,18 @@ scripts/in-container.sh scripts/test-headless.sh run cargo run --example play   
   it (actions, play requests, progress, editor, hotkey/MIDI targets); things about the file stay
   path-based (decode cache, preload, durations, waveform, folder events). "Duplicate" adds a clip
   with the source's name (numbered), color, volume and trim but no triggers, and opens it in the
-  editor; it stays only if the editor is saved (`SoundEditor::unsaved_copy`). "🗑 Delete…" (every
-  clip) asks in the "Delete sound" window (`app/delete.rs`, `ui/delete.rs`; always, Esc/close
-  cancels): a clip of a file with more clips only leaves the config (`AppState::delete_clip`;
-  deleting the file's own clip moves the lowest-numbered extra clip into its place, with its shown
-  name and its spot in the order); the last clip moves the file to the desktop trash
-  (`library::trash::SystemTrash`, the `trash` crate; a fake in tests) and drops its config and order
-  entries (`forget_file`). A failed trash shows the error and changes nothing. A clip's display name is its `name`, else the file stem (extra clips:
-  `"<stem> (<id+1>)"`); search matches display names and file stems.
+  editor; it stays only if the editor is saved (`SoundEditor::unsaved_copy`). Extra clips get a
+  random unused id (`SoundConfig::next_clip_id`), and no clip ever takes another one's id, so its
+  plays stay its own. "🗑 Delete…" (every clip) asks in the "Delete sound" window
+  (`app/delete.rs`, `ui/delete.rs`; always, Esc/close cancels): a clip of a file with more clips
+  only leaves the config (`AppState::delete_clip`; the file's own clip is reset and marked
+  `own_clip_deleted`, the other clips keep their ids); the last clip moves the file to the desktop
+  trash (`library::trash::SystemTrash`, the `trash` crate; a fake in tests) and drops its config
+  and order entries (`forget_file`). A failed trash shows the error and changes nothing.
+  `clips_of` reads the file's entry directly (`sound_config(clip 0)` is `None` for a hidden own
+  clip). A clip's display name is its `name`, else `AppState::default_name`: the file stem,
+  numbered by position among the file's clips (`"<stem> (2)"`; the editor and rename dialog get it
+  passed in); search matches display names and file stems.
 - Look (`ui/style.rs`, applied to both themes in `App::new`): egui's default visuals plus more
   spacing (item spacing 10×8, button padding 10×5, 26 px widgets, 13.5 px body text, 3 px corners),
   text fields a step lighter than egui's near-black (`text_edit_bg_color`, also the waveform
@@ -219,8 +229,9 @@ scripts/in-container.sh scripts/test-headless.sh run cargo run --example play   
   and drop, `Look`) with a `Shape` (size, axis, paint fn): `ui/tiles.rs` paints hand-made 180×90
   tiles in equal columns (no `egui::Grid`/`Button`): the name centered at the largest of
   20/17/14/12 px that fits (≤ 3 rows, then "…"), a dim footer with `AppState::length_label` left
-  and `trigger_label` right; `ui/sound_list.rs` paints full-width 30 px rows filled with the tile
-  color (name left, length and triggers in columns on the right). Both: the progress bar at the
+  and `play_label` (`▶ 12`, while shown) + `trigger_label` right; `ui/sound_list.rs` paints
+  full-width 30 px rows filled with the tile color (name left, length, play count (a column only
+  while shown) and triggers in columns on the right). Both: the progress bar at the
   bottom, accessible label `"<name>\n<subtitle>"`. Colors: `app/colors.rs` + `ui/tile_color.rs`
   (theme-tuned preset fills, black/white text by contrast, swatch pickers). Order: `app/order.rs`
   (`arrange`, move, insert after; entries of missing files are kept); clips are dragged onto each
@@ -356,6 +367,29 @@ scripts/in-container.sh scripts/test-headless.sh run cargo run --example play   
 - `tests/midi_alsa.rs` needs `/dev/snd/seq` and runs only inside the container; it skips otherwise.
   The kernel sequencer isn't namespaced, so `in-container.sh` passes the host's through only with
   `SOUNDBOARS_HOST_MIDI=1` (the test then only touches its own virtual port). Agents: don't set it.
+
+## Play counts
+
+- `plays::format`: `FileHash` (SHA-256, lowercase hex), `PlayRecord { at, hash, clip }`,
+  `format_line`/`parse_line`/`parse_log` (unparseable lines are skipped: torn lines, newer event
+  types), `log_file_name`, `is_log_file` (exactly `.soundboars-plays-<8 hex>.log`, so sync
+  conflict copies don't count twice) and `is_plays_file` (any `.soundboars-plays-*`).
+- `plays::log::PlayLog` runs a `plays` thread that owns hashing (cached by length + mtime) and all
+  log I/O: `PlayLogger::played(path, clip)` (cloneable, from any thread; the time is taken there,
+  whole seconds) appends to `<folder>/<own log>` with `O_APPEND` and reports `PlayEvent::Logged`
+  (also when writing failed: the count goes up for the session; `Failed` once until a write
+  works). `hash_sounds(paths)` → `Hashed`, `load(folder)` / `reload(log)` → `Loaded` (a gone log has no
+  plays). It calls `wake` after every event. A play of a file that can't be read is dropped.
+- App side: `App::play` (clicks, only with audio) and the `triggers` thread (`Dispatcher::start`
+  gets the logger; only with a player) log plays where they're started, so hotkey plays are
+  written while the window gets no frames. `App::watch` loads a folder's logs; `library_changed`
+  hashes the listed sounds (the thread reports a hash only when it changed; the app keeps a
+  file's old hash until then). Watcher events for
+  `is_plays_file` never reach the library (our own appends would rescan it): another device's log
+  is reloaded, ours is ignored. `app/plays.rs::Plays` (pure) keeps hashes, logs and counts per
+  folder; `AppState::play_count` / `play_label`.
+- Tests: `plays::*` unit tests on temp dirs; GUI tests write distinct bytes into the fixture's
+  sounds (the fixture's files are all empty, so they'd share a hash and their plays).
 
 ## URL import
 

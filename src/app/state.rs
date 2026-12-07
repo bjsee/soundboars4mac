@@ -15,6 +15,7 @@ use super::clips::{ClipId, default_name, file_stem};
 use super::delete::DeleteDialog;
 use super::level::{LevelAllDialog, Levels};
 use super::midi::MidiState;
+use super::plays::Plays;
 use super::recording::RecordDialog;
 use super::rename::Rename;
 use super::sound_editor::SoundEditor;
@@ -67,6 +68,8 @@ pub struct AppState {
     pub input_devices: Vec<Source>,
     /// The clips' auto level measurements (see [`Self::level_requests`]).
     pub(super) levels: Levels,
+    /// How often clips were played.
+    pub plays: Plays,
 }
 
 impl AppState {
@@ -98,6 +101,7 @@ impl AppState {
             record: None,
             input_devices: Vec::new(),
             levels: Levels::default(),
+            plays: Plays::default(),
         }
     }
 
@@ -131,7 +135,16 @@ impl AppState {
     pub fn display_name(&self, clip: &ClipId) -> String {
         self.sound_config(clip)
             .and_then(|meta| meta.name)
-            .unwrap_or_else(|| default_name(&file_stem(&clip.path), clip.clip))
+            .unwrap_or_else(|| self.default_name(clip))
+    }
+
+    /// The name the clip shows without a name of its own (see [`default_name`]).
+    pub fn default_name(&self, clip: &ClipId) -> String {
+        let position = self
+            .clips_of(&clip.path)
+            .iter()
+            .position(|other| other == clip);
+        default_name(&file_stem(&clip.path), position.unwrap_or_default())
     }
 
     /// Plays the clip with its trim from the config, at its volume times its auto level.
@@ -198,10 +211,11 @@ impl AppState {
             .collect()
     }
 
-    /// What a tile says below its name, e.g. `0:01.20 · Note 36 · Ctrl+F13`: its
-    /// [`Self::length_label`] and [`Self::trigger_label`].
+    /// What a tile says below its name, e.g. `0:01.20 · ▶ 12 · Note 36 · Ctrl+F13`: its
+    /// [`Self::length_label`], [`Self::play_label`] and [`Self::trigger_label`].
     pub fn subtitle(&self, clip: &ClipId) -> String {
-        let parts = [self.length_label(clip), self.trigger_label(clip)];
+        let plays = self.play_label(clip).unwrap_or_default();
+        let parts = [self.length_label(clip), plays, self.trigger_label(clip)];
         let parts: Vec<String> = parts.into_iter().filter(|part| !part.is_empty()).collect();
         parts.join(" · ")
     }

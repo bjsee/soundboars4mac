@@ -46,7 +46,10 @@ pub fn bindings(config: &Config) -> Vec<(Binding, Target)> {
                 }
                 let binding = Binding {
                     id: id.clone(),
-                    description: format!("Play {}", clip_name(key, clip, sound)),
+                    description: format!(
+                        "Play {}",
+                        clip_name(key, file.clip_position(clip), sound)
+                    ),
                     hotkey: sound.hotkey,
                 };
                 let target = Target::Play(ClipId::new(tab.path.join(key), clip));
@@ -57,9 +60,9 @@ pub fn bindings(config: &Config) -> Vec<(Binding, Target)> {
     bindings
 }
 
-/// The name of the clip `clip` of the sound `key`, as its tile shows it.
-fn clip_name(key: &str, clip: u32, sound: &SoundConfig) -> String {
-    (sound.name.clone()).unwrap_or_else(|| clips::default_name(&file_stem(key), clip))
+/// The name of the clip at `position` among the clips of the sound `key`, as its tile shows it.
+fn clip_name(key: &str, position: usize, sound: &SoundConfig) -> String {
+    (sound.name.clone()).unwrap_or_else(|| clips::default_name(&file_stem(key), position))
 }
 
 /// A new shortcut id for a clip of the sound `file_name`: `play-<slug>`, made unique among all
@@ -306,7 +309,7 @@ mod tests {
         assert_eq!(
             summary,
             [
-                ("play-air-horn-2", "Play Air horn (3)", &clip(2)),
+                ("play-air-horn-2", "Play Air horn (2)", &clip(2)),
                 ("play-air-horn-3", "Play Horn intro", &clip(4)),
             ]
         );

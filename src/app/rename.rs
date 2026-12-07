@@ -12,6 +12,7 @@ pub struct Rename {
     pub file_name: String,
     /// As edited (see [`Self::saved_name`]).
     pub name: String,
+    default_name: String,
     /// The name field should take the keyboard focus (it just opened).
     pub focus: bool,
 }
@@ -28,18 +29,19 @@ pub enum RenameAction {
 }
 
 impl Rename {
-    /// Renames `clip`, starting from the name it shows now.
-    pub fn open(clip: &ClipId, saved: &SoundConfig) -> Self {
+    /// Renames `clip`, starting from the name it shows now; `default_name` is what it shows
+    /// without a name of its own.
+    pub fn open(clip: &ClipId, saved: &SoundConfig, default_name: String) -> Self {
         let path = &clip.path;
         let file_name = path.file_name().map_or_else(
             || path.display().to_string(),
             |name| name.to_string_lossy().into_owned(),
         );
-        let default = clips::default_name(&clips::file_stem(path), clip.clip);
         Self {
             clip: clip.clone(),
             file_name,
-            name: saved.name.clone().unwrap_or(default),
+            name: saved.name.clone().unwrap_or_else(|| default_name.clone()),
+            default_name,
             focus: true,
         }
     }
@@ -55,7 +57,7 @@ impl Rename {
 
     /// What the clip shows without a name of its own (the field's hint).
     pub fn default_name(&self) -> String {
-        clips::default_name(&clips::file_stem(&self.clip.path), self.clip.clip)
+        self.default_name.clone()
     }
 
     /// The name to save, like "Edit sound" does: `None` when it's blank or the default name.
@@ -71,7 +73,7 @@ mod tests {
     #[test]
     fn opens_with_the_shown_name_and_focuses_the_field() {
         let clip = ClipId::new("/sounds/Air horn.mp3", 1);
-        let rename = Rename::open(&clip, &SoundConfig::default());
+        let rename = Rename::open(&clip, &SoundConfig::default(), "Air horn (2)".to_owned());
         assert_eq!(rename.name, "Air horn (2)");
         assert_eq!(rename.default_name(), "Air horn (2)");
         assert_eq!(rename.file_name, "Air horn.mp3");
@@ -81,7 +83,10 @@ mod tests {
             name: Some("Intro".to_owned()),
             ..SoundConfig::default()
         };
-        assert_eq!(Rename::open(&clip, &named).name, "Intro");
+        assert_eq!(
+            Rename::open(&clip, &named, "Air horn (2)".to_owned()).name,
+            "Intro"
+        );
     }
 
     #[test]
@@ -89,6 +94,7 @@ mod tests {
         let mut rename = Rename::open(
             &ClipId::file("/sounds/Airhorn.wav"),
             &SoundConfig::default(),
+            "Airhorn".to_owned(),
         );
         assert_eq!(rename.saved_name(), None);
         rename.edit(RenameAction::Focused);
